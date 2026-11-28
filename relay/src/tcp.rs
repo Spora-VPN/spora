@@ -226,7 +226,13 @@ async fn serve_tcp_sweeping(listener: TcpListener, state: Arc<TcpRelayState>, ev
         Ok(a) => info!("tcp-relay listening on {a}"),
         Err(_) => info!("tcp-relay listening"),
     }
-    let mut sweep = tokio::time::interval(every);
+    // The first sweep comes one period after the start, not at it. Nothing
+    // is parked at the start, and a tick due at once does not come at once:
+    // the runtime delivers it when it next turns its timers, after the
+    // first connections are in. A test that closes a parked connection and
+    // needs it still held, for a client to pass over, counts on no sweep in
+    // the first period.
+    let mut sweep = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -420,7 +426,9 @@ mod tests {
         let rk = sig.routing_hash();
 
         // What a sharer parked before it restarted, and what it parks
-        // after: the relay holds both, the closed one first.
+        // after: the relay holds both, the closed one first. It is the
+        // client that must pass over the closed one: the accept loop's
+        // first sweep is `PARK_SWEEP_EVERY` away.
         let before_restart = park(addr, &sig.park_preamble(&[])).await;
         wait_parked_for(&state, &rk, 1).await;
         drop(before_restart);
@@ -488,6 +496,38 @@ mod tests {
         assert_eq!(wait_parked(&state, 1).await, 1);
         drop(sharer);
         assert_eq!(wait_parked(&state, 0).await, 0, "the closed park stayed");
+    }
+
+    #[tokio::test]
+    async fn the_accept_loop_does_not_sweep_as_it_starts() {
+        // A connection parked and closed before the loop runs: a sweep at
+        // the start would drop it within milliseconds. A relay that sweeps
+        // nothing in its first period is what lets a test hold a closed
+        // connection parked until a client comes.
+        let state = TcpRelayState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sharer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (conn, _) = listener.accept().await.unwrap();
+        drop(sharer);
+        for _ in 0..40 {
+            if !sharer_still_there(&conn) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!sharer_still_there(&conn), "the close never arrived");
+        let rk = [0x55u8; 20];
+        state.park(rk, conn);
+
+        tokio::spawn(serve_tcp_sweeping(
+            listener,
+            state.clone(),
+            Duration::from_secs(3600),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(parked_for(&state, &rk), 1, "swept before a period passed");
     }
 
     #[tokio::test]

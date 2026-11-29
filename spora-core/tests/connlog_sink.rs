@@ -5,9 +5,11 @@
 //! The exit drops flows to local addresses, loopback included, so the flow
 //! that reaches a destination here is a DNS query: the forwarder takes it at
 //! its synthetic address and sends it to an upstream of the share's choosing,
-//! which may be on loopback, and logs it as a flow to that upstream. A
-//! datagram to a private address gives the blocked flow. TCP with byte
-//! counts through a real network is spora-lab's `connlog` suite.
+//! which may be on loopback, and logs it as a flow to that upstream, marked
+//! as the forwarder's (over UDP and over TCP). A datagram to a private
+//! address gives the blocked flow. TCP with byte counts through a real
+//! network, to a destination the client chose, is spora-lab's `connlog`
+//! suite.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -76,6 +78,25 @@ async fn start_resolver() -> SocketAddr {
         }
     });
     addr
+}
+
+/// A resolver on loopback that also takes DNS over TCP at the same address:
+/// it accepts connections and keeps them open.
+async fn start_resolver_with_tcp() -> SocketAddr {
+    loop {
+        let addr = start_resolver().await;
+        // The same port number may be some other program's on TCP.
+        let Ok(listener) = tokio::net::TcpListener::bind(addr).await else {
+            continue;
+        };
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                held.push(conn);
+            }
+        });
+        return addr;
+    }
 }
 
 /// The client's address inside the tunnel.
@@ -149,6 +170,49 @@ async fn run_client(session: &ShareSession, src_port: u16) -> ConnectResult {
     client
 }
 
+/// Open a TCP connection through the tunnel from inner port `src_port` to
+/// `dst`, as far as the exit needs to take it for a connection: the SYN,
+/// and the ACK of the exit's answer.
+async fn open_tcp(client: &mut ConnectResult, src_port: u16, dst: [u8; 4], dst_port: u16) {
+    const ISN: u32 = 7000;
+    let segment = |seq: u32, ack: Option<u32>| {
+        let tcp =
+            etherparse::PacketBuilder::ipv4(INNER, dst, 64).tcp(src_port, dst_port, seq, 64240);
+        let tcp = match ack {
+            None => tcp.syn(),
+            Some(ack) => tcp.ack(ack),
+        };
+        let mut pkt = Vec::new();
+        tcp.write(&mut pkt, &[]).unwrap();
+        pkt
+    };
+    client
+        .transport
+        .send(segment(ISN, None))
+        .await
+        .expect("SYN");
+    // The exit's SYN-ACK, among whatever else the tunnel carries.
+    let theirs = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(pkt)) = client.transport.next().await {
+            if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+                continue;
+            }
+            let tcp = &pkt[usize::from(pkt[0] & 0x0F) * 4..];
+            let from_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+            let to_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+            if (from_port, to_port) == (dst_port, src_port) && tcp[13] & 0x12 == 0x12 {
+                return Some(u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]));
+            }
+        }
+        None
+    })
+    .await
+    .expect("timed out waiting for the exit's SYN-ACK")
+    .expect("the tunnel closed before the SYN-ACK came");
+    let ack = segment(ISN + 1, Some(theirs.wrapping_add(1)));
+    client.transport.send(ack).await.expect("ACK");
+}
+
 /// What one client's visit must leave in a share's log, in the order the
 /// share produced it: a session that came through `relay`, the query as a
 /// flow from `src_port` to `resolver`, the refused datagram, the session's
@@ -177,6 +241,8 @@ fn assert_one_visit(
             src,
             dst,
             confirmed: true,
+            // The query went where the share's forwarder sent it.
+            dns_forwarder: true,
             ts_ms: opened,
         },
         EventKind::FlowEstablished {
@@ -413,6 +479,95 @@ async fn a_directory_and_a_sink_hold_the_same_log() {
     let blocked = flows.iter().find(|f| f.id == blocked_id).expect("blocked");
     assert_eq!(blocked.dst, Ipv4Addr::from(PRIVATE).to_string());
     assert_eq!(blocked.end_reason.as_deref(), Some("blocked"));
+}
+
+/// DNS over TCP goes through the forwarder as queries do: the client's
+/// connection to the forwarder's address is logged as a flow to the upstream
+/// the share dialed for it, marked as the forwarder's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forwarded_tcp_connection_is_the_forwarders_flow() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let _ = env_logger::builder().is_test(true).try_init();
+    let relay = start_relay().await;
+    let resolver = start_resolver_with_tcp().await;
+    let sink = Arc::new(MemorySink::default());
+    let log = ConnLogConfig::to_sink(sink.clone());
+    let (session, named) = start_share(relay, resolver, log).await.expect("share()");
+    tokio::time::sleep(Duration::from_millis(300)).await; // let registration land
+
+    let config = Config {
+        enable_direct_upgrade: false,
+        ..Config::default()
+    };
+    let mut client = connect(session.url.clone(), &config)
+        .await
+        .expect("connect()");
+    let proxy = dns::PROXY_ADDR.octets();
+    open_tcp(&mut client, 40004, proxy, dns::PROXY_PORT).await;
+    // The record is opened once an upstream took the share's dial.
+    wait_for("the connection to reach the upstream", || {
+        let established = |k: &EventKind| matches!(k, EventKind::FlowEstablished { .. });
+        sink.of(named).iter().any(established)
+    })
+    .await;
+    client.stopper.stop().await;
+    drop(client);
+    session.stop().await;
+    wait_for("the share's stop", || {
+        matches!(
+            sink.of(named).last(),
+            Some(EventKind::Mark {
+                mark: Mark::ShareStop,
+                ..
+            })
+        )
+    })
+    .await;
+
+    let kinds = sink.of(named);
+    let flows: Vec<&EventKind> = kinds
+        .iter()
+        .filter(|k| {
+            matches!(
+                k,
+                EventKind::FlowOpen { .. }
+                    | EventKind::FlowBlocked { .. }
+                    | EventKind::FlowEstablished { .. }
+                    | EventKind::FlowClose { .. }
+            )
+        })
+        .collect();
+    let [
+        EventKind::FlowOpen {
+            flow,
+            proto: 6,
+            src,
+            dst,
+            confirmed: true,
+            dns_forwarder: true,
+            ..
+        },
+        EventKind::FlowEstablished {
+            flow: established_flow,
+            egress: Some(egress),
+            ..
+        },
+        EventKind::FlowClose {
+            flow: closed_flow,
+            established: true,
+            ..
+        },
+    ] = flows[..]
+    else {
+        panic!("unexpected flow events: {flows:#?}");
+    };
+    assert_eq!(
+        (*src, *dst),
+        (SocketAddr::from((INNER, 40004)), resolver),
+        "from the client's inner address to the upstream, not to the forwarder's address"
+    );
+    assert_eq!(egress.ip(), resolver.ip());
+    assert_eq!((established_flow, closed_flow), (flow, flow));
 }
 
 /// A directory that cannot be written still fails the share, with a sink

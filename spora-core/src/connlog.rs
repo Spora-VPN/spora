@@ -295,6 +295,14 @@ pub enum EventKind {
         /// (netstack re-origination); `false` for the passive meter, which
         /// sees traffic *offered* to the tunnel.
         confirmed: bool,
+        /// `true` when the flow is the share's own DNS forwarder's (see
+        /// [`crate::dns`]): a query, or a DNS-over-TCP connection, that the
+        /// client sent to the forwarder's address and the exit passed on
+        /// to `dst`, a resolver of the exit's choosing. `false` for a flow
+        /// to a destination the client chose, and always for the passive
+        /// meter, which sees a forwarded query only as traffic to the
+        /// forwarder's address. The database does not store it.
+        dns_forwarder: bool,
     },
     /// A flow refused by policy: complete in itself, no close follows.
     FlowBlocked {
@@ -739,6 +747,31 @@ impl SessionLog {
         dst: SocketAddr,
         confirmed: bool,
     ) -> Option<FlowGuard> {
+        self.open_flow(proto, src, dst, confirmed, false)
+    }
+
+    /// Open the record of a flow of the share's own DNS forwarder: what the
+    /// client at `src` sent to the forwarder's address, re-originated toward
+    /// `upstream`. Like [`flow_open`](Self::flow_open) otherwise, and
+    /// confirmed: only an exit that re-originates the flow knows its
+    /// upstream.
+    pub(crate) fn dns_flow_open(
+        &self,
+        proto: u8,
+        src: SocketAddr,
+        upstream: SocketAddr,
+    ) -> Option<FlowGuard> {
+        self.open_flow(proto, src, upstream, true, true)
+    }
+
+    fn open_flow(
+        &self,
+        proto: u8,
+        src: SocketAddr,
+        dst: SocketAddr,
+        confirmed: bool,
+        dns_forwarder: bool,
+    ) -> Option<FlowGuard> {
         if !self.log_destinations || !self.allow_flow_record() {
             return None;
         }
@@ -752,6 +785,7 @@ impl SessionLog {
             src,
             dst,
             confirmed,
+            dns_forwarder,
         });
         Some(FlowGuard {
             id,
@@ -1275,6 +1309,10 @@ fn flush_batch(
                 src,
                 dst,
                 confirmed,
+                // Not stored: the schema is what existing logs and their
+                // readers have. Here a forwarded query is a flow to its
+                // upstream like any other.
+                dns_forwarder: _,
             } => {
                 tx.execute(
                     "INSERT OR IGNORE INTO flows(id, session_id, proto, src_ip, src_port, dst_ip, dst_port, first_ms, confirmed)
@@ -2555,6 +2593,7 @@ mod tests {
                 src,
                 dst,
                 confirmed: true,
+                dns_forwarder: false,
                 ..
             },
             EventKind::FlowEstablished {
@@ -2801,6 +2840,80 @@ mod tests {
             }
         }
         assert_eq!(seen_flows, 2);
+    }
+
+    /// A flow of the share's own DNS forwarder says so in its open event,
+    /// and a flow to a destination the client chose does not, whichever
+    /// meter opened it. The database keeps the two alike: its schema has
+    /// no column for it, and a forwarded query is a flow to its upstream
+    /// there as it always was.
+    #[test]
+    fn a_forwarders_flow_says_so_at_the_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(MemorySink::default());
+        let identity = ShareIdentity::generate();
+        let cfg = test_cfg(dir.path()).with_sink(sink.clone());
+        let log = ConnLog::open(cfg, &identity, None).unwrap();
+        let session = log.session(addr([203, 0, 113, 1], 443));
+        let client = |port| addr([10, 0, 85, 2], port);
+        let resolver = addr([9, 9, 9, 9], 53);
+        // A query and a DNS-over-TCP connection the forwarder passed on, a
+        // connection of the client's own (to a resolver, even: the port
+        // does not make it the forwarder's), and one the passive meter saw.
+        let flows = [
+            session.dns_flow_open(17, client(5353), resolver),
+            session.dns_flow_open(6, client(5354), resolver),
+            session.flow_open(6, client(5355), resolver, true),
+            session.flow_open(17, client(5356), addr([100, 64, 0, 53], 53), false),
+        ];
+        for flow in flows {
+            flow.expect("a flow record").close("closed", Duration::ZERO);
+        }
+        session.end("ended");
+        drop(session);
+        drop(log);
+        wait_for(dir.path(), share_stopped);
+
+        let opened: Vec<(u16, u8, bool, bool)> = sink
+            .kinds()
+            .iter()
+            .filter_map(|kind| match *kind {
+                EventKind::FlowOpen {
+                    proto,
+                    src,
+                    confirmed,
+                    dns_forwarder,
+                    ..
+                } => Some((src.port(), proto, confirmed, dns_forwarder)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                (5353, 17, true, true),
+                (5354, 6, true, true),
+                (5355, 6, true, false),
+                (5356, 17, false, false),
+            ]
+        );
+
+        let db = open_readonly(dir.path()).unwrap();
+        let mut rows = query_flows(&db, &FlowQuery::default()).unwrap();
+        rows.sort_by_key(|f| f.src_port);
+        let stored: Vec<_> = rows
+            .iter()
+            .map(|f| (f.src_port, f.proto, f.dst.as_str(), f.dst_port, f.confirmed))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                (5353, 17, "9.9.9.9", 53, true),
+                (5354, 6, "9.9.9.9", 53, true),
+                (5355, 6, "9.9.9.9", 53, true),
+                (5356, 17, "100.64.0.53", 53, false),
+            ]
+        );
     }
 
     /// A host that runs many shares gives them all one sink: each event

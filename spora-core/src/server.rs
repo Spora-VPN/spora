@@ -491,7 +491,7 @@ async fn handle_tcp_streams(
                     let flow = flow.or_else(|| {
                         dns_fwd.as_ref()?;
                         slog.as_ref()
-                            .and_then(|sl| sl.flow_open(PROTO_TCP, local, remote, true))
+                            .and_then(|sl| sl.dns_flow_open(PROTO_TCP, local, remote))
                     });
                     match dialed {
                         Dialed::Connected { stream: remote_stream, egress, stash } => {
@@ -662,7 +662,8 @@ impl NATEntry {
 /// Forward one UDP query to an upstream and write the answer back to the
 /// client from the synthetic address (see `crate::dns`). One connection-log
 /// flow per query, against the upstream that was actually used — the
-/// forwarder's re-origination point is as much an egress as the NAT's.
+/// forwarder's re-origination point is as much an egress as the NAT's —
+/// and marked as the forwarder's, since the client chose no destination.
 async fn forward_dns_query(
     fwd: Arc<DnsForwarder>,
     query: Vec<u8>,
@@ -676,7 +677,7 @@ async fn forward_dns_query(
         Ok(answer) => {
             if let Some(f) = slog
                 .as_ref()
-                .and_then(|sl| sl.flow_open(PROTO_UDP, local, answer.upstream, true))
+                .and_then(|sl| sl.dns_flow_open(PROTO_UDP, local, answer.upstream))
             {
                 f.established(answer.egress);
                 f.add_up(query.len() as u64);
@@ -696,7 +697,7 @@ async fn forward_dns_query(
             if let dns::ForwardError::Unanswered { last_upstream, .. } = &e
                 && let Some(f) = slog
                     .as_ref()
-                    .and_then(|sl| sl.flow_open(PROTO_UDP, local, *last_upstream, true))
+                    .and_then(|sl| sl.dns_flow_open(PROTO_UDP, local, *last_upstream))
             {
                 f.add_up(query.len() as u64);
                 f.close("error", Duration::ZERO);
@@ -963,9 +964,10 @@ pub enum TunnelError {
 /// `crate::dns`) ahead of the `block_local` check. `slog`, when set,
 /// receives per-flow connection-log records (TCP at accept/close with byte
 /// counts and the egress source address; UDP per NAT-table flow; forwarded
-/// DNS per query, against the upstream used). That log is the only per-flow
-/// record: every log line that names a flow's addresses goes to
-/// [`FLOW_LOG_TARGET`], which the diagnostic log file never keeps.
+/// DNS per query, against the upstream used and marked as the forwarder's).
+/// That log is the only per-flow record: every log line that names a flow's
+/// addresses goes to [`FLOW_LOG_TARGET`], which the diagnostic log file
+/// never keeps.
 pub(crate) async fn start_tunnel(
     transport: IpTransport,
     protector: SocketProtector,
@@ -1342,6 +1344,171 @@ mod tests {
                 .await
                 .is_none(),
             "blocked without a forwarder"
+        );
+        cancel.cancel();
+    }
+
+    /// The client's inner address in the connection-log test below.
+    const INNER: [u8; 4] = [10, 200, 0, 2];
+
+    /// A sink that keeps what it is handed.
+    #[derive(Default)]
+    struct Events(std::sync::Mutex<Vec<crate::connlog::EventKind>>);
+
+    impl crate::connlog::ConnLogSink for Events {
+        fn event(&self, event: crate::connlog::ConnLogEvent) {
+            self.0.lock().unwrap().push(event.kind);
+        }
+    }
+
+    /// A resolver on loopback that takes queries over UDP and connections
+    /// over TCP at one address, as the forwarder expects of an upstream.
+    async fn fake_resolver_udp_and_tcp() -> (SocketAddr, tokio::net::TcpListener) {
+        loop {
+            let udp = fake_resolver().await;
+            // The same port number may be some other program's on TCP.
+            if let Ok(tcp) = tokio::net::TcpListener::bind(udp).await {
+                return (udp, tcp);
+            }
+        }
+    }
+
+    /// Open a TCP connection from the client's inner `src_port` to `dst`
+    /// as far as the netstack needs to hand it to the exit: the SYN, and
+    /// the ACK of the netstack's answer.
+    async fn open_tcp(handle: &mut MockTransportHandle, src_port: u16, dst: SocketAddr) {
+        let IpAddr::V4(dst_ip) = dst.ip() else {
+            panic!("an IPv4 destination");
+        };
+        const ISN: u32 = 7000;
+        let segment = |seq: u32, ack: Option<u32>| {
+            let tcp = etherparse::PacketBuilder::ipv4(INNER, dst_ip.octets(), 64).tcp(
+                src_port,
+                dst.port(),
+                seq,
+                64240,
+            );
+            let tcp = match ack {
+                None => tcp.syn(),
+                Some(ack) => tcp.ack(ack),
+            };
+            let mut pkt = Vec::new();
+            tcp.write(&mut pkt, &[]).unwrap();
+            pkt
+        };
+        handle.send(segment(ISN, None)).unwrap();
+        // The netstack's SYN-ACK for this connection, among whatever else
+        // the tunnel is saying.
+        let theirs = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let pkt = handle.recv().await.expect("the tunnel is up");
+                if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+                    continue;
+                }
+                let tcp = &pkt[usize::from(pkt[0] & 0x0F) * 4..];
+                let from_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+                let to_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+                let syn_ack = tcp[13] & 0x12 == 0x12;
+                if (from_port, to_port) == (dst.port(), src_port) && syn_ack {
+                    return u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+                }
+            }
+        })
+        .await
+        .expect("the netstack answers the SYN");
+        handle
+            .send(segment(ISN + 1, Some(theirs.wrapping_add(1))))
+            .unwrap();
+    }
+
+    /// What the exit sends for the share's DNS forwarder is marked as the
+    /// forwarder's in the connection log, over UDP and over TCP, and a flow
+    /// to a destination the client chose is not. (`block_local` is off so
+    /// that such destinations can be on loopback.)
+    #[tokio::test]
+    async fn connlog_marks_the_dns_forwarders_flows_and_no_others() {
+        use crate::connlog::{ConnLog, ConnLogConfig, EventKind};
+
+        let _ = env_logger::builder().is_test(true).try_init();
+        let (upstream, _upstream_tcp) = fake_resolver_udp_and_tcp().await;
+        let fwd =
+            dns::DnsForwarder::with_fallback(dns::DnsUpstream::Servers(vec![upstream]), Vec::new());
+        // Destinations of the client's own choosing.
+        let chosen_udp = fake_resolver().await;
+        let chosen_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chosen_tcp_addr = chosen_tcp.local_addr().unwrap();
+
+        let sink = Arc::new(Events::default());
+        let identity = crate::identity::ShareIdentity::generate();
+        let log = ConnLog::open(ConnLogConfig::to_sink(sink.clone()), &identity, None).unwrap();
+        let slog = log.session("203.0.113.1:443".parse().unwrap());
+
+        let (mock, mut handle) = mock_transport();
+        let cancel = CancellationToken::new();
+        let cancel_inner = cancel.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel(
+                Box::new(mock),
+                None,
+                cancel_inner,
+                false,
+                Some(fwd),
+                Some(slog),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Through the forwarder: a query, and a DNS-over-TCP connection.
+        handle.send(dns_query_packet(40000, b"a query")).unwrap();
+        open_tcp(&mut handle, 40001, dns::proxy_socket()).await;
+        // To destinations of the client's own: a datagram and a connection.
+        let IpAddr::V4(chosen_ip) = chosen_udp.ip() else {
+            unreachable!("bound on 127.0.0.1");
+        };
+        let mut datagram = Vec::new();
+        etherparse::PacketBuilder::ipv4(INNER, chosen_ip.octets(), 64)
+            .udp(40002, chosen_udp.port())
+            .write(&mut datagram, b"a datagram")
+            .unwrap();
+        handle.send(datagram).unwrap();
+        open_tcp(&mut handle, 40003, chosen_tcp_addr).await;
+
+        let opens = || {
+            let mut opens: Vec<(u8, u16, SocketAddr, bool, bool)> = sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|kind| match *kind {
+                    EventKind::FlowOpen {
+                        proto,
+                        src,
+                        dst,
+                        confirmed,
+                        dns_forwarder,
+                        ..
+                    } => Some((proto, src.port(), dst, confirmed, dns_forwarder)),
+                    _ => None,
+                })
+                .collect();
+            opens.sort();
+            opens
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while opens().len() < 4 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            opens(),
+            [
+                // The forwarder's: the destination is the upstream.
+                (PROTO_TCP, 40001, upstream, true, true),
+                // The client's own: the destination is the one it named.
+                (PROTO_TCP, 40003, chosen_tcp_addr, true, false),
+                (PROTO_UDP, 40000, upstream, true, true),
+                (PROTO_UDP, 40002, chosen_udp, true, false),
+            ]
         );
         cancel.cancel();
     }

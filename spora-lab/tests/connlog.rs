@@ -500,6 +500,8 @@ fn sink_handed_tcp_flow() -> Result<(), String> {
             src,
             dst,
             confirmed: true,
+            // A destination the client chose, not the share's forwarder.
+            dns_forwarder: false,
             ..
         },
         EventKind::FlowEstablished {

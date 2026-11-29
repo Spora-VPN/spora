@@ -800,7 +800,12 @@ pub struct Step {
     pub detail: Option<String>,
 }
 
-/// A measurement taken while the tunnel was up.
+/// A measurement taken while the tunnel was up: of each session on a timer
+/// ([`RecordConfig::sample_interval`]), and once more as the session ends,
+/// just ahead of its `session_end` step (or, for a session still up when
+/// the record closes, just ahead of the close). So a session's last sample
+/// carries its final totals, and a session shorter than the interval still
+/// has one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sample {
     pub id: String,
@@ -821,7 +826,8 @@ pub struct Sample {
     pub tx_pkts: u64,
     pub rx_pkts: u64,
     /// Rates over the interval since the same session's previous sample;
-    /// absent on a session's first.
+    /// absent on a session's first. A session's last sample comes when the
+    /// session ends, so its interval is whatever was left of one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_bps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1003,6 +1009,13 @@ pub fn build_info() -> Build {
 /// Called inline for every entry as it is produced. **Must not block** — the
 /// tunnel's own tasks are the ones calling it. An application that wants to
 /// do real work with entries should push them into a channel and return.
+///
+/// A session's last [`Sample`] reaches the subscriber before that session's
+/// `session_end` step, and before the close for a session still up then, so
+/// a subscriber that forgets a session at its end has had its final totals.
+/// Entries that different tasks produce at the same moment may arrive in
+/// either order: a timer sample can come a hair after the last one, with
+/// totals no larger.
 pub type RecordSubscriber = Arc<dyn Fn(&Entry) + Send + Sync>;
 
 /// How this process records. `None` on [`crate::Config`] means no recording
@@ -1014,8 +1027,9 @@ pub struct RecordConfig {
     /// memory only, for a caller that reads it through [`Recorder::snapshot`]
     /// or a [`RecordSubscriber`].
     pub dir: Option<PathBuf>,
-    /// How often to take a quality sample while a tunnel is up. Zero
-    /// disables sampling.
+    /// How often to take a quality sample while a tunnel is up. Whatever
+    /// the interval, a session is sampled once more as it ends (see
+    /// [`Sample`]). Zero disables sampling, that last sample included.
     pub sample_interval: Duration,
     /// Record files to keep in `dir` (oldest deleted first).
     pub keep_files: usize,
@@ -1291,23 +1305,40 @@ struct Traffic {
     /// Final figures of the sessions that have ended.
     ended_tx: u64,
     ended_rx: u64,
-    /// Sessions still counting, by slot; read when the record closes.
-    live: Vec<(u64, Arc<LinkCounters>)>,
+    /// Sessions still counting; read when the record closes.
+    live: Vec<LiveSession>,
     next_slot: u64,
     /// Whether any session was counted. A run that never was (an embedder
     /// sampling by hand) closes on its last sample's figures.
     counted: bool,
 }
 
+/// A session the record is counting (see [`Recorder::count_traffic`]).
+struct LiveSession {
+    slot: u64,
+    counters: Arc<LinkCounters>,
+    /// The (session, cycle) its samples are tagged with.
+    key: SessionKey,
+    last_sample: Option<LastSample>,
+    /// It has had its last sample ([`Recorder::last_sample`]): the record
+    /// takes no further sample of it.
+    sampled_out: bool,
+}
+
+/// How the record samples a live session by itself: called as the record
+/// closes with the session still up, for the session's figures as they
+/// stand. Called with no lock of the record's held.
+pub(crate) type LastSample = Arc<dyn Fn() -> SampleInput + Send + Sync>;
+
 impl Traffic {
     fn total(&self) -> Option<(u64, u64)> {
         self.counted.then(|| {
             self.live
                 .iter()
-                .fold((self.ended_tx, self.ended_rx), |(tx, rx), (_, c)| {
+                .fold((self.ended_tx, self.ended_rx), |(tx, rx), live| {
                     (
-                        tx + c.tx_bytes.load(Ordering::Relaxed),
-                        rx + c.rx_bytes.load(Ordering::Relaxed),
+                        tx + live.counters.tx_bytes.load(Ordering::Relaxed),
+                        rx + live.counters.rx_bytes.load(Ordering::Relaxed),
                     )
                 })
         })
@@ -1327,13 +1358,20 @@ impl Drop for TrafficCount {
         let Some(inner) = self.rec.inner.as_ref() else {
             return;
         };
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = st.traffic.live.iter().position(|(s, _)| *s == self.slot) {
-            let (_, c) = st.traffic.live.swap_remove(i);
-            st.traffic.ended_tx += c.tx_bytes.load(Ordering::Relaxed);
-            st.traffic.ended_rx += c.rx_bytes.load(Ordering::Relaxed);
-        }
-        st.last_samples.remove(&(self.rec.session, self.rec.cycle));
+        let ended = {
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_samples.remove(&(self.rec.session, self.rec.cycle));
+            let at = st.traffic.live.iter().position(|l| l.slot == self.slot);
+            at.map(|i| {
+                let live = st.traffic.live.swap_remove(i);
+                st.traffic.ended_tx += live.counters.tx_bytes.load(Ordering::Relaxed);
+                st.traffic.ended_rx += live.counters.rx_bytes.load(Ordering::Relaxed);
+                live
+            })
+        };
+        // Outside the lock: what the session gave the record to sample it
+        // with is the caller's, and dropping it may run the caller's code.
+        drop(ended);
     }
 }
 
@@ -1546,55 +1584,46 @@ impl Recorder {
 
     /// Take a quality sample.
     pub fn sample(&self, s: SampleInput) {
+        self.take_sample(s, false);
+    }
+
+    /// Take the last sample of this handle's session, as the session ends:
+    /// its final figures, for whoever records the `session_end` to call
+    /// just ahead of it. Once only: a later sample of the session, a second
+    /// last one included, is not recorded, and neither is this one when the
+    /// record closed first (the close took it, see
+    /// [`count_traffic`](Self::count_traffic)).
+    pub(crate) fn last_sample(&self, s: SampleInput) {
+        self.take_sample(s, true);
+    }
+
+    fn take_sample(&self, s: SampleInput, last: bool) {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
         let at_ms = self.elapsed_ms();
-        let (tx_bps, rx_bps) = {
+        let key = (self.session, self.cycle);
+        let entry = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.tx_bytes = s.tx_bytes;
-            st.rx_bytes = s.rx_bytes;
-            // Against this session's previous sample only: its first sample
-            // has no rate rather than one computed across sessions.
-            let rates = st
-                .last_samples
-                .insert((self.session, self.cycle), (at_ms, s.tx_bytes, s.rx_bytes))
-                .and_then(|(prev_ms, prev_tx, prev_rx)| {
-                    let dt = at_ms.saturating_sub(prev_ms);
-                    (dt > 0).then(|| {
-                        (
-                            s.tx_bytes.saturating_sub(prev_tx) * 8 * 1000 / dt,
-                            s.rx_bytes.saturating_sub(prev_rx) * 8 * 1000 / dt,
-                        )
-                    })
-                });
-            match rates {
-                Some((tx, rx)) => (Some(tx), Some(rx)),
-                None => (None, None),
+            if inner.closed.load(Ordering::SeqCst) {
+                return;
             }
+            // Judged and recorded under one lock, as the close judges it:
+            // a session's last sample is taken exactly once, by its end or
+            // by the close, and no sample of it follows in the record.
+            if let Some(live) = st.traffic.live.iter_mut().find(|l| l.key == key) {
+                if live.sampled_out {
+                    return;
+                }
+                live.sampled_out = last;
+            }
+            let entry = Entry::Sample(make_sample(inner, &mut st, key, at_ms, s));
+            inner.keep(&mut st, &entry);
+            entry
         };
-        self.emit(Entry::Sample(Sample {
-            id: inner.id.clone(),
-            at_ms,
-            path: s.path,
-            carrier: s.carrier,
-            session: self.session,
-            cycle: self.cycle,
-            rtt_ms: s.rtt_ms,
-            rtt_src: s.rtt_src,
-            tx_bytes: s.tx_bytes,
-            rx_bytes: s.rx_bytes,
-            tx_pkts: s.tx_pkts,
-            rx_pkts: s.rx_pkts,
-            tx_bps,
-            rx_bps,
-            lost_pkts: s.lost_pkts,
-            cwnd: s.cwnd,
-            mtu: s.mtu,
-            mtu_src: s.mtu_src,
-            probes_sent: s.probes_sent,
-            probes_lost: s.probes_lost,
-        }));
+        if let Some(sub) = inner.subscriber.as_ref() {
+            sub(&entry);
+        }
     }
 
     /// Count one session's traffic toward the run's closing total, for as
@@ -1602,13 +1631,29 @@ impl Recorder {
     /// counters as they stand then, and dropping the handle (the session is
     /// over) folds its final figures in — so every session counts, and a run
     /// shorter than the sample interval still reports what it carried.
-    pub(crate) fn count_traffic(&self, counters: Arc<LinkCounters>) -> TrafficCount {
+    ///
+    /// `last_sample`, when given, is how the record samples the session once
+    /// more if it closes while the session is still up (see [`LastSample`]):
+    /// the sample goes in just ahead of the close, tagged as this handle's
+    /// samples are. A session that ends first has had its last sample by
+    /// then ([`last_sample`](Self::last_sample)), and gets no other.
+    pub(crate) fn count_traffic(
+        &self,
+        counters: Arc<LinkCounters>,
+        last_sample: Option<LastSample>,
+    ) -> TrafficCount {
         let slot = self.inner.as_ref().map_or(0, |inner| {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot = st.traffic.next_slot;
             st.traffic.next_slot += 1;
             st.traffic.counted = true;
-            st.traffic.live.push((slot, counters));
+            st.traffic.live.push(LiveSession {
+                slot,
+                counters,
+                key: (self.session, self.cycle),
+                last_sample,
+                sampled_out: false,
+            });
             slot
         });
         TrafficCount {
@@ -1681,10 +1726,6 @@ impl Recorder {
 
     /// Fold a concluded step into the running summary. Kept in one place so
     /// the closing figures cannot drift from the steps that produced them.
-    fn account(&self, st: &mut State, step: &Step) {
-        Self::account_into(st, step)
-    }
-
     fn account_into(st: &mut State, step: &Step) {
         match (step.kind, step.outcome) {
             (StepKind::SessionUp, StepOutcome::Ok) => {
@@ -1727,7 +1768,8 @@ impl Recorder {
     /// the record has closed — a step handle dropped late, a sample racing
     /// the teardown — is not recorded at all. Because `closed` is judged
     /// and the disk queue fed under the same lock [`finish`] queues the
-    /// close under, the close is the last line on disk.
+    /// close under, the close is the last line on disk. (Samples go the
+    /// same way through [`Recorder::take_sample`].)
     fn emit(&self, entry: Entry) {
         let Some(inner) = self.inner.as_ref() else {
             return;
@@ -1737,44 +1779,7 @@ impl Recorder {
             if inner.closed.load(Ordering::SeqCst) {
                 return;
             }
-            match &entry {
-                Entry::Step(s) if s.outcome == StepOutcome::Started => {
-                    if st.steps.len() < inner.max_entries {
-                        st.steps.push(s.clone());
-                    } else {
-                        st.dropped_in_memory += 1;
-                    }
-                }
-                Entry::Step(s) => {
-                    // A conclusion supersedes its own `started` entry rather
-                    // than appearing twice.
-                    if let Some(prev) = st.steps.iter_mut().rev().find(|p| p.seq == s.seq) {
-                        *prev = s.clone();
-                        fold_superseding(&mut st, s);
-                    } else {
-                        self.account(&mut st, s);
-                        if st.steps.len() < inner.max_entries {
-                            st.steps.push(s.clone());
-                        } else {
-                            // Keep the beginning of the story: that is where
-                            // the explanation usually is.
-                            st.dropped_in_memory += 1;
-                        }
-                    }
-                }
-                Entry::Sample(s) => {
-                    if st.samples.len() >= inner.max_entries {
-                        st.samples.pop_front();
-                        st.dropped_in_memory += 1;
-                    }
-                    st.samples.push_back(s.clone());
-                }
-                Entry::Gap(g) => st.gaps.push(g.clone()),
-                Entry::Open(_) | Entry::Close(_) => {}
-            }
-            if let Some(sink) = inner.sink.as_ref() {
-                sink.send(&inner.id, entry.at_ms(), entry.clone());
-            }
+            inner.keep(&mut st, &entry);
         }
         if let Some(sub) = inner.subscriber.as_ref() {
             sub(&entry);
@@ -1782,16 +1787,85 @@ impl Recorder {
     }
 }
 
+impl Inner {
+    /// Put an entry into the in-memory record and onto the disk queue. The
+    /// caller holds the state lock, and has judged `closed` under it.
+    fn keep(&self, st: &mut State, entry: &Entry) {
+        match entry {
+            Entry::Step(s) if s.outcome == StepOutcome::Started => {
+                if st.steps.len() < self.max_entries {
+                    st.steps.push(s.clone());
+                } else {
+                    st.dropped_in_memory += 1;
+                }
+            }
+            Entry::Step(s) => {
+                // A conclusion supersedes its own `started` entry rather
+                // than appearing twice.
+                if let Some(prev) = st.steps.iter_mut().rev().find(|p| p.seq == s.seq) {
+                    *prev = s.clone();
+                    fold_superseding(st, s);
+                } else {
+                    Recorder::account_into(st, s);
+                    if st.steps.len() < self.max_entries {
+                        st.steps.push(s.clone());
+                    } else {
+                        // Keep the beginning of the story: that is where
+                        // the explanation usually is.
+                        st.dropped_in_memory += 1;
+                    }
+                }
+            }
+            Entry::Sample(s) => {
+                if st.samples.len() >= self.max_entries {
+                    st.samples.pop_front();
+                    st.dropped_in_memory += 1;
+                }
+                st.samples.push_back(s.clone());
+            }
+            Entry::Gap(g) => st.gaps.push(g.clone()),
+            Entry::Open(_) | Entry::Close(_) => {}
+        }
+        if let Some(sink) = self.sink.as_ref() {
+            sink.send(&self.id, entry.at_ms(), entry.clone());
+        }
+    }
+}
+
 /// Write a record's ending. The first call wins, so several teardown paths
 /// racing each other — an explicit close, a cancelled session, the recorder
 /// simply being dropped — produce one ending, not three.
+///
+/// A session still up as the record closes gets its last sample here, just
+/// ahead of the close: its own end comes too late to be recorded (an exit
+/// that stops closes its record before its sessions have wound down).
 fn finish(inner: &Inner, outcome: Outcome, reason: Option<Reason>, detail: Option<String>) {
     if inner.closed.swap(true, Ordering::SeqCst) {
         return;
     }
+    // From here nothing else is recorded, so what follows is the record's
+    // ending whatever else is going on. The sessions that have not had
+    // their last sample are asked for their figures with the state
+    // unlocked: that is their code.
+    let live: Vec<(SessionKey, LastSample)> = {
+        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let live = st.traffic.live.iter().filter(|l| !l.sampled_out);
+        live.filter_map(|l| Some((l.key, l.last_sample.clone()?)))
+            .collect()
+    };
+    let last: Vec<(SessionKey, SampleInput)> = live
+        .into_iter()
+        .map(|(key, sample)| (key, sample()))
+        .collect();
     let at_ms = inner.t0.elapsed().as_millis() as u64;
-    let close = {
+    let (samples, close) = {
         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut samples = Vec::with_capacity(last.len());
+        for (key, input) in last {
+            let entry = Entry::Sample(make_sample(inner, &mut st, key, at_ms, input));
+            inner.keep(&mut st, &entry);
+            samples.push(entry);
+        }
         if let Some(up) = st.up_since_ms.take() {
             st.connected_ms += at_ms.saturating_sub(up);
         }
@@ -1817,10 +1891,66 @@ fn finish(inner: &Inner, outcome: Outcome, reason: Option<Reason>, detail: Optio
         if let Some(sink) = inner.sink.as_ref() {
             sink.send(&inner.id, at_ms, entry.clone());
         }
-        entry
+        (samples, entry)
     };
     if let Some(sub) = inner.subscriber.as_ref() {
+        for sample in &samples {
+            sub(sample);
+        }
         sub(&close);
+    }
+}
+
+/// A sample of the session `key` names, taken at `at_ms` from `s`, with its
+/// rates against that session's previous sample (which this one becomes).
+fn make_sample(
+    inner: &Inner,
+    st: &mut State,
+    key: SessionKey,
+    at_ms: u64,
+    s: SampleInput,
+) -> Sample {
+    st.tx_bytes = s.tx_bytes;
+    st.rx_bytes = s.rx_bytes;
+    // Against this session's previous sample only: its first sample has no
+    // rate rather than one computed across sessions.
+    let rates = st
+        .last_samples
+        .insert(key, (at_ms, s.tx_bytes, s.rx_bytes))
+        .and_then(|(prev_ms, prev_tx, prev_rx)| {
+            let dt = at_ms.saturating_sub(prev_ms);
+            (dt > 0).then(|| {
+                (
+                    s.tx_bytes.saturating_sub(prev_tx) * 8 * 1000 / dt,
+                    s.rx_bytes.saturating_sub(prev_rx) * 8 * 1000 / dt,
+                )
+            })
+        });
+    let (tx_bps, rx_bps) = match rates {
+        Some((tx, rx)) => (Some(tx), Some(rx)),
+        None => (None, None),
+    };
+    Sample {
+        id: inner.id.clone(),
+        at_ms,
+        path: s.path,
+        carrier: s.carrier,
+        session: key.0,
+        cycle: key.1,
+        rtt_ms: s.rtt_ms,
+        rtt_src: s.rtt_src,
+        tx_bytes: s.tx_bytes,
+        rx_bytes: s.rx_bytes,
+        tx_pkts: s.tx_pkts,
+        rx_pkts: s.rx_pkts,
+        tx_bps,
+        rx_bps,
+        lost_pkts: s.lost_pkts,
+        cwnd: s.cwnd,
+        mtu: s.mtu,
+        mtu_src: s.mtu_src,
+        probes_sent: s.probes_sent,
+        probes_lost: s.probes_lost,
     }
 }
 
@@ -3020,11 +3150,11 @@ mod tests {
         let rec = Recorder::start(&RecordConfig::in_memory(), Role::Client, None, vec![], true);
         let earlier = Arc::new(LinkCounters::default());
         let current = Arc::new(LinkCounters::default());
-        let counting = rec.for_cycle(0).count_traffic(earlier.clone());
+        let counting = rec.for_cycle(0).count_traffic(earlier.clone(), None);
         earlier.tx_bytes.fetch_add(100, Ordering::Relaxed);
         earlier.rx_bytes.fetch_add(200, Ordering::Relaxed);
         drop(counting); // that session is over
-        let _counting = rec.for_cycle(1).count_traffic(current.clone());
+        let _counting = rec.for_cycle(1).count_traffic(current.clone(), None);
         current.tx_bytes.fetch_add(10, Ordering::Relaxed);
         current.rx_bytes.fetch_add(20, Ordering::Relaxed);
         // A sample from the earlier session must not decide the total.
@@ -3047,6 +3177,101 @@ mod tests {
         rec.close(Outcome::ClosedLocally, None, None);
         let close = rec.snapshot().unwrap().close.unwrap();
         assert_eq!((close.tx_bytes, close.rx_bytes), (7, 9));
+    }
+
+    /// A session's last sample is taken exactly once, whichever comes first:
+    /// its end (`last_sample`, which whoever records the `session_end` calls
+    /// ahead of it) or the record's close, which samples the sessions still
+    /// up just ahead of itself. Nothing of a session follows its last
+    /// sample, and nothing at all follows the close.
+    #[test]
+    fn a_sessions_last_sample_is_taken_once_by_its_end_or_by_the_close() {
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let cfg = RecordConfig::in_memory().with_subscriber(Arc::new(move |e: &Entry| {
+            sink.lock().unwrap().push(e.clone());
+        }));
+        let rec = Recorder::start(&cfg, Role::Exit, None, vec![], true);
+        // What the record is given to sample a live session with: its
+        // counters, read when asked.
+        let sampler = |counters: &Arc<LinkCounters>| -> LastSample {
+            let counters = counters.clone();
+            Arc::new(move || SampleInput {
+                tx_bytes: counters.tx_bytes.load(Ordering::Relaxed),
+                rx_bytes: counters.rx_bytes.load(Ordering::Relaxed),
+                ..Default::default()
+            })
+        };
+        let (ending, staying, unsampled) = (
+            Arc::new(LinkCounters::default()),
+            Arc::new(LinkCounters::default()),
+            Arc::new(LinkCounters::default()),
+        );
+        let (first, second, third) = (rec.for_session(1), rec.for_session(2), rec.for_session(3));
+        let _first = first.count_traffic(ending.clone(), Some(sampler(&ending)));
+        let _second = second.count_traffic(staying.clone(), Some(sampler(&staying)));
+        // Counted, but with no way to sample it (sampling switched off).
+        let _third = third.count_traffic(unsampled.clone(), None);
+
+        // The first session ends: its figures, then its end.
+        ending.tx_bytes.fetch_add(500, Ordering::Relaxed);
+        ending.rx_bytes.fetch_add(700, Ordering::Relaxed);
+        first.last_sample(sampler(&ending)());
+        first
+            .mark(StepKind::SessionEnd)
+            .ok_because(Reason::Replaced, "a newer session");
+        // A timer that had not heard yet, and an end recorded twice.
+        ending.tx_bytes.fetch_add(1, Ordering::Relaxed);
+        first.sample(sampler(&ending)());
+        first.last_sample(sampler(&ending)());
+
+        // The record closes with the second session up.
+        staying.tx_bytes.fetch_add(40, Ordering::Relaxed);
+        staying.rx_bytes.fetch_add(60, Ordering::Relaxed);
+        unsampled.tx_bytes.fetch_add(3, Ordering::Relaxed);
+        rec.close(Outcome::ClosedLocally, Some(Reason::LocalShutdown), None);
+        // Its own end comes after the close, as an exit's does on a stop.
+        second.last_sample(sampler(&staying)());
+        second
+            .mark(StepKind::SessionEnd)
+            .ok_because(Reason::LocalShutdown, "stopped");
+
+        let seen = entries.lock().unwrap();
+        let told: Vec<String> = seen
+            .iter()
+            .skip(1) // the open
+            .map(|e| match e {
+                Entry::Sample(s) => {
+                    format!("sample {:?} {}/{}", s.session, s.tx_bytes, s.rx_bytes)
+                }
+                Entry::Step(s) => format!("{} {:?}", s.kind, s.session),
+                Entry::Close(c) => format!("close {}/{}", c.tx_bytes, c.rx_bytes),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "sample Some(1) 500/700",
+                "session_end Some(1)",
+                "sample Some(2) 40/60",
+                // Every session's traffic, the unsampled one's too.
+                "close 544/760",
+            ]
+        );
+        // The record in memory says the same.
+        let snap = rec.snapshot().unwrap();
+        let kept: Vec<_> = snap
+            .samples
+            .iter()
+            .map(|s| (s.session, s.tx_bytes, s.rx_bytes, s.tx_bps))
+            .collect();
+        assert_eq!(
+            kept,
+            [(Some(1), 500, 700, None), (Some(2), 40, 60, None)],
+            "one sample a session, each its first: no rate"
+        );
+        assert_eq!(snap.steps_of(StepKind::SessionEnd).count(), 1);
     }
 
     /// A record whose last handle goes down with a panicking thread says the

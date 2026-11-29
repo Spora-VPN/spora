@@ -47,7 +47,7 @@ pub struct LinkCounters {
 
 impl LinkCounters {
     /// Note what ended the transport, unless something already has.
-    fn note_end(&self, cause: impl FnOnce() -> Fault) {
+    pub(crate) fn note_end(&self, cause: impl FnOnce() -> Fault) {
         let mut slot = self.ended_by.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(cause());

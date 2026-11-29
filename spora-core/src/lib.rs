@@ -2546,6 +2546,12 @@ pub(crate) struct SessionMeters {
     /// Set for carriers that declare a fixed frame size instead of probing
     /// for one.
     fixed_mtu: Option<u16>,
+    /// The record's count of this session (`Recorder::count_traffic`), from
+    /// `spawn_sampler` until the last of the session's meters is dropped.
+    /// Not the sampler task's own: that task ends the moment its session is
+    /// cancelled, and a record that closes at that same moment (a share
+    /// stopping) must still find the session to take its last sample.
+    counting: Arc<std::sync::OnceLock<record::TrafficCount>>,
 }
 
 /// The client's session that is up right now (see `connect`).
@@ -2566,6 +2572,7 @@ impl SessionMeters {
             counters: Arc::new(LinkCounters::default()),
             quic: Arc::new(std::sync::Mutex::new(quic.clone())),
             fixed_mtu: quic.is_none().then_some(fixed_mtu),
+            counting: Arc::default(),
         }
     }
 
@@ -2632,7 +2639,15 @@ impl SessionMeters {
         self.end_step().ok_because(why, detail);
     }
 
+    /// The session's `session_end` step, to conclude. Its last sample goes
+    /// in first: the session's final figures, whenever its last timer
+    /// sample was (a session shorter than the interval never had one), and
+    /// ahead of the end, so that a reader of the record who lets go of a
+    /// session at its `session_end` has them by then.
     fn end_step(&self) -> record::StepHandle {
+        if !self.rec.sample_interval().is_zero() {
+            self.rec.last_sample(self.sample_input());
+        }
         self.rec
             .mark(StepKind::SessionEnd)
             .carrier(self.carrier)
@@ -2640,6 +2655,24 @@ impl SessionMeters {
     }
 
     fn take_sample(&self) {
+        self.rec.sample(self.sample_input());
+    }
+
+    /// How the record samples this session by itself, should it close with
+    /// the session still up (see `Recorder::count_traffic`).
+    fn last_sample(&self) -> record::LastSample {
+        // Without this session's recorder and its count: the record would
+        // hold itself, and the count would never be dropped.
+        let meters = SessionMeters {
+            rec: Recorder::disabled(),
+            counting: Arc::default(),
+            ..self.clone()
+        };
+        Arc::new(move || meters.sample_input())
+    }
+
+    /// The session's figures as they stand.
+    fn sample_input(&self) -> record::SampleInput {
         let c = &self.counters;
         let mut s = record::SampleInput {
             path: self.path.get(),
@@ -2681,27 +2714,38 @@ impl SessionMeters {
                 s.mtu_src = self.fixed_mtu.map(|_| MtuSource::Declared);
             }
         }
-        self.rec.sample(s);
+        s
     }
 }
 
 /// Sample this session until it ends — its router stops (`ended`, see
-/// [`UpgradeSender::ended`]) or `cancel` fires — and meanwhile count its
-/// traffic toward the run's closing total. Cheap: a few atomics and one
-/// `stats()` call per interval.
+/// [`UpgradeSender::ended`]) or `cancel` fires — and count its traffic
+/// toward the run's closing total for as long as its meters live. Cheap: a
+/// few atomics and one `stats()` call per interval.
 ///
 /// Ending with the session, not the run, matters on the client: every
 /// redial builds a new session, and a sampler that lived as long as the run
 /// would go on sampling (and holding the connection of) each dead one.
+///
+/// The timer is not what takes a session's last sample: that comes with the
+/// session's end (`SessionMeters::end_step`), or from the record as it
+/// closes with the session still up, which is what it is given
+/// `SessionMeters::last_sample` for.
 fn spawn_sampler(meters: SessionMeters, cancel: CancellationToken, ended: CancellationToken) {
     if !meters.rec.is_enabled() {
         return;
     }
     let interval = meters.rec.sample_interval();
-    let traffic = meters.rec.count_traffic(meters.counters.clone());
+    let last_sample = (!interval.is_zero()).then(|| meters.last_sample());
+    // Kept by the meters, so by whoever is to record the session's end, and
+    // dropped with the last of them, folding the session's final figures
+    // in. (Once per session: a second call would count it twice.)
+    let _ = meters.counting.set(
+        meters
+            .rec
+            .count_traffic(meters.counters.clone(), last_sample),
+    );
     tokio::spawn(async move {
-        // Dropped when the session ends, folding its final figures in.
-        let _traffic = traffic;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -4618,6 +4662,183 @@ mod tests {
         rec.close(Outcome::ClosedLocally, None, None);
         let close = rec.snapshot().unwrap().close.unwrap();
         assert_eq!((close.tx_bytes, close.rx_bytes), (500, 700));
+    }
+
+    /// What a record's subscriber was told, an entry a line.
+    fn told(entries: &std::sync::Mutex<Vec<record::Entry>>) -> Vec<String> {
+        let entries = entries.lock().unwrap();
+        let line = |e: &record::Entry| match e {
+            record::Entry::Open(_) => "open".to_string(),
+            record::Entry::Sample(s) => {
+                format!("sample {:?} {}/{}", s.session, s.tx_bytes, s.rx_bytes)
+            }
+            record::Entry::Step(s) => format!("{} {:?} {:?}", s.kind, s.session, s.reason),
+            record::Entry::Close(c) => format!("close {}/{}", c.tx_bytes, c.rx_bytes),
+            record::Entry::Gap(_) => "gap".to_string(),
+        };
+        entries.iter().map(line).collect()
+    }
+
+    /// A session is sampled once more as it ends, whatever its timer did:
+    /// its final figures go into the record just ahead of its
+    /// `session_end`, so a session shorter than the sample interval leaves
+    /// a sample too. A session still up when the record closes (a share
+    /// that stops closes its record before its sessions have wound down)
+    /// gets that sample just ahead of the close, and what its own end says
+    /// afterwards is not recorded, as nothing is after a close.
+    #[tokio::test]
+    async fn a_session_is_sampled_once_more_as_it_ends() {
+        use crate::record::RecordConfig;
+
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let cfg = RecordConfig {
+            // No timer sample in this test's lifetime.
+            sample_interval: Duration::from_secs(3600),
+            ..RecordConfig::in_memory()
+        }
+        .with_subscriber(Arc::new(move |e: &record::Entry| {
+            sink.lock().unwrap().push(e.clone());
+        }));
+        let rec = Recorder::start(&cfg, Role::Exit, None, Vec::new(), true);
+        let session = |n: u32| {
+            let meters = SessionMeters::new(
+                &rec.for_session(n),
+                Carrier::Quic,
+                PathKind::Relay,
+                None,
+                1200,
+            );
+            let cancel = CancellationToken::new();
+            spawn_sampler(meters.clone(), cancel.clone(), CancellationToken::new());
+            (meters, cancel)
+        };
+        let carry = |meters: &SessionMeters, tx: u64, rx: u64| {
+            meters.counters.tx_bytes.fetch_add(tx, Ordering::Relaxed);
+            meters.counters.rx_bytes.fetch_add(rx, Ordering::Relaxed);
+        };
+
+        // Replaced by a newer client.
+        let (first, first_cancel) = session(1);
+        carry(&first, 500, 700);
+        first_cancel.cancel();
+        first.record_local_end(Reason::Replaced, "a newer session took its place");
+        // The peer closed it.
+        let (second, _second_cancel) = session(2);
+        carry(&second, 20, 30);
+        second
+            .counters
+            .note_end(|| Fault::new(Reason::PeerClosed, "closed by peer"));
+        second.record_end();
+        // It died: the keepalive gave up.
+        let (third, _third_cancel) = session(3);
+        carry(&third, 1, 2);
+        third
+            .counters
+            .note_end(|| Fault::new(Reason::KeepaliveTimeout, "no answer"));
+        third.record_end();
+        // A timer that fires late takes no sample of an ended session.
+        third.take_sample();
+        // Still up as the share stops: the record closes first.
+        let (fourth, fourth_cancel) = session(4);
+        carry(&fourth, 4000, 6000);
+        fourth_cancel.cancel();
+        tokio::task::yield_now().await; // its sampler task ends
+        rec.close_shutdown(Some(Reason::LocalShutdown));
+        carry(&fourth, 1, 1);
+        fourth.record_local_end(Reason::LocalShutdown, "the share stopped");
+
+        assert_eq!(
+            told(&entries),
+            [
+                "open",
+                "sample Some(1) 500/700",
+                "session_end Some(1) Some(Replaced)",
+                "sample Some(2) 20/30",
+                "session_end Some(2) Some(PeerClosed)",
+                "sample Some(3) 1/2",
+                "session_end Some(3) Some(KeepaliveTimeout)",
+                "sample Some(4) 4000/6000",
+                "close 4521/6732",
+            ]
+        );
+    }
+
+    /// The client's side of the same: the session's last sample comes ahead
+    /// of the `session_end` its stop records, and a second is not taken at
+    /// the close that follows.
+    #[tokio::test]
+    async fn a_stopping_clients_session_is_sampled_ahead_of_its_end() {
+        use crate::record::RecordConfig;
+
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let cfg = RecordConfig::in_memory().with_subscriber(Arc::new(move |e: &record::Entry| {
+            sink.lock().unwrap().push(e.clone());
+        }));
+        let rec = Recorder::start(&cfg, Role::Client, None, Vec::new(), true);
+        let meters = SessionMeters::new(
+            &rec.for_cycle(0),
+            Carrier::Quic,
+            PathKind::Relay,
+            None,
+            1200,
+        );
+        let run = CancellationToken::new();
+        spawn_sampler(meters.clone(), run.clone(), CancellationToken::new());
+        meters.counters.tx_bytes.fetch_add(90, Ordering::Relaxed);
+        meters.counters.rx_bytes.fetch_add(10, Ordering::Relaxed);
+        // As `connect`'s closer does when the caller stops.
+        run.cancel();
+        meters.record_local_end(Reason::LocalShutdown, "the tunnel was stopped");
+        rec.close_shutdown(Some(Reason::LocalShutdown));
+        assert_eq!(
+            told(&entries),
+            [
+                "open",
+                "sample None 90/10",
+                "session_end None Some(LocalShutdown)",
+                "close 90/10",
+            ]
+        );
+        let sample = &rec.snapshot().unwrap().samples[0];
+        assert_eq!((sample.session, sample.cycle), (None, Some(0)));
+    }
+
+    /// A record with sampling switched off (`sample_interval` zero) takes
+    /// no last sample either; the close still totals the traffic.
+    #[tokio::test]
+    async fn a_record_that_does_not_sample_takes_no_last_sample() {
+        use crate::record::RecordConfig;
+
+        let cfg = RecordConfig {
+            sample_interval: Duration::ZERO,
+            ..RecordConfig::in_memory()
+        };
+        let rec = Recorder::start(&cfg, Role::Exit, None, Vec::new(), true);
+        let session = |n: u32| {
+            let meters = SessionMeters::new(
+                &rec.for_session(n),
+                Carrier::Quic,
+                PathKind::Relay,
+                None,
+                1200,
+            );
+            spawn_sampler(
+                meters.clone(),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            );
+            meters.counters.tx_bytes.fetch_add(10, Ordering::Relaxed);
+            meters
+        };
+        let ended = session(1);
+        ended.record_local_end(Reason::Replaced, "a newer session took its place");
+        let _up = session(2);
+        rec.close_shutdown(Some(Reason::LocalShutdown));
+        let snap = rec.snapshot().unwrap();
+        assert!(snap.samples.is_empty(), "{:?}", snap.samples);
+        assert_eq!(snap.close.unwrap().tx_bytes, 20);
     }
 
     #[test]

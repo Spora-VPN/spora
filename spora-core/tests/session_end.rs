@@ -6,6 +6,11 @@
 //! and for a client process that exits right after stopping. A session that
 //! died on one end is a failure on the other end too, even when that end
 //! hears the close. Both ends, over a real relay on loopback.
+//!
+//! However a session ends, its record has the session's final figures: a
+//! sample taken as it ends, ahead of its `session_end` (every session here
+//! is far shorter than the records' sample interval, so that sample is the
+//! only one it has).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +21,9 @@ use tokio::net::UdpSocket as TokioUdp;
 use tokio::sync::mpsc;
 
 use spora_core::identity::{DeviceIdentity, RelayEndpoint, Share, Token};
-use spora_core::record::{Outcome, Reason, RecordConfig, Recorder, StepKind, StepOutcome};
+use spora_core::record::{
+    Entry, Outcome, Reason, RecordConfig, Recorder, Sample, StepKind, StepOutcome,
+};
 use spora_core::{Config, ExitMode, SessionHandler, Timings, TunnelEvent, connect, share};
 
 /// How often the traffic tests stop a busy session: a send that sees the
@@ -66,6 +73,25 @@ fn failing_exit(after: Duration) -> SessionHandler {
         Box::pin(async move {
             tokio::time::sleep(after).await;
             drop(transport);
+        })
+    })
+}
+
+/// An exit handler that sends every packet it is handed back to the client,
+/// until the tunnel ends or is cancelled.
+fn echoing_exit() -> SessionHandler {
+    Arc::new(|transport, cancel| {
+        Box::pin(async move {
+            let (mut sink, mut stream) = transport.split();
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = stream.next() => match res {
+                        Some(Ok(pkt)) => if sink.send(pkt).await.is_err() { break },
+                        _ => break,
+                    },
+                }
+            }
         })
     })
 }
@@ -134,6 +160,35 @@ fn first_session_end(rec: &Recorder) -> Option<(StepOutcome, Option<Reason>, Opt
         .steps_of(StepKind::SessionEnd)
         .map(|s| (s.outcome, s.reason, s.detail.clone()))
         .next()
+}
+
+/// Every session whose end `rec` holds was sampled as it ended: one sample
+/// of that session (these sessions are shorter than the sample interval, so
+/// none came from the timer), taken no later than its `session_end`.
+fn assert_sampled_at_its_end(rec: &Recorder, whose: &str) {
+    let snap = rec.snapshot().unwrap();
+    let ends: Vec<_> = snap.steps_of(StepKind::SessionEnd).collect();
+    assert!(!ends.is_empty(), "{whose}: no session_end to check");
+    for end in ends {
+        let of_session: Vec<&Sample> = snap
+            .samples
+            .iter()
+            .filter(|s| (s.session, s.cycle) == (end.session, end.cycle))
+            .collect();
+        let [sample] = of_session[..] else {
+            panic!(
+                "{whose}: {} samples of the session that ended {:?}: {of_session:?}",
+                of_session.len(),
+                end.reason
+            );
+        };
+        assert!(
+            sample.at_ms <= end.at_ms,
+            "{whose}: sampled at {} ms, after its end at {} ms",
+            sample.at_ms,
+            end.at_ms
+        );
+    }
 }
 
 fn configs() -> (
@@ -250,6 +305,8 @@ async fn a_client_that_leaves_is_no_failure_of_the_exit() {
         client.record.snapshot().unwrap().outcome(),
         Outcome::ClosedLocally
     );
+    assert_sampled_at_its_end(&exit_record, "the exit, left by its client");
+    assert_sampled_at_its_end(&client.record, "the client that stopped");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -472,6 +529,8 @@ async fn a_client_whose_tunnel_died_is_a_failure_of_the_exit_too() {
         ),
         "the exit heard the client's session die: {exit_end:?}"
     );
+    assert_sampled_at_its_end(&client.record, "the client whose keepalive gave up");
+    assert_sampled_at_its_end(&session.record, "the exit of a client that died");
     let exit_record = session.record.clone();
     session.stop().await;
     assert_eq!(exit_record.snapshot().unwrap().outcome(), Outcome::Lost);
@@ -505,6 +564,8 @@ async fn an_exit_that_fails_is_a_failure_of_the_client() {
         ),
         "the client heard the exit's session die: {client_end:?}"
     );
+    assert_sampled_at_its_end(&client.record, "the client of an exit that failed");
+    assert_sampled_at_its_end(&session.record, "the exit whose handler failed");
     client.cancel.cancel();
     reader.abort();
     session.stop().await;
@@ -572,5 +633,154 @@ async fn a_client_process_that_exits_right_after_stopping_still_says_goodbye() {
         wrong.is_empty(),
         "{} of {ROUNDS} clients that stopped and exited were not heard leaving: {wrong:?}",
         wrong.len()
+    );
+}
+
+/// What a record's subscriber was told, in the order it was told.
+type Told = Arc<std::sync::Mutex<Vec<Entry>>>;
+
+fn told_to(config: &mut Config) -> Told {
+    let told = Told::default();
+    let sink = told.clone();
+    let record = RecordConfig::in_memory().with_subscriber(Arc::new(move |e: &Entry| {
+        sink.lock().unwrap().push(e.clone());
+    }));
+    config.record = Some(record);
+    told
+}
+
+/// Send `count` packets to an echoing exit and read them all back.
+async fn echo_through(client: &mut spora_core::ConnectResult, count: usize) {
+    for _ in 0..count {
+        client.transport.send(packet()).await.expect("send");
+    }
+    let mut back = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while back < count {
+            match client.transport.next().await {
+                Some(Ok(pkt)) if pkt.len() == packet().len() => back += 1,
+                Some(Ok(_)) => {}
+                other => panic!("the tunnel ended after {back} of {count} echoes: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out after {back} of {count} echoes"));
+}
+
+/// The samples and `session_end`s among what a subscriber was told, and the
+/// close: each as a short line, in order.
+fn samples_and_ends(told: &Told) -> Vec<String> {
+    let told = told.lock().unwrap();
+    let line = |e: &Entry| match e {
+        Entry::Sample(s) => Some(format!(
+            "sample {:?}/{:?} tx {} rx {}",
+            s.session, s.cycle, s.tx_bytes, s.rx_bytes
+        )),
+        Entry::Step(s) if s.kind == StepKind::SessionEnd && s.outcome != StepOutcome::Started => {
+            let reason = s.reason.map(|r| r.to_string()).unwrap_or_default();
+            Some(format!("end {:?}/{:?} {reason}", s.session, s.cycle))
+        }
+        Entry::Close(_) => Some("close".to_string()),
+        _ => None,
+    };
+    told.iter().filter_map(line).collect()
+}
+
+/// A session shorter than the record's sample interval (30 s here, the
+/// default) still leaves a sample with what it carried, and a record's
+/// subscriber is told it before it is told the session ended: for a session
+/// a newer client replaced, one the peer closed, and one that was up when
+/// its share stopped (whose own end comes after the record's close, so its
+/// sample comes just ahead of the close).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_shorter_than_the_sample_interval_leaves_its_totals() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let relay = start_relay().await;
+    let (mut share_config, mut first_config, mut share_rx, mut first_rx) =
+        configs_with(echoing_exit(), Timings::default());
+    let exit_told = told_to(&mut share_config);
+    let first_told = told_to(&mut first_config);
+    let (second_tx, mut second_rx) = mpsc::unbounded_channel();
+    let mut second_config = Config {
+        event_hook: hooked(second_tx),
+        ..first_config.clone()
+    };
+    let second_told = told_to(&mut second_config);
+    let session = share_at(relay, share_config).await.expect("share()");
+    tokio::time::sleep(Duration::from_millis(300)).await; // let registration land
+
+    // The first client carries 20 packets each way. It stays dormant (the
+    // default), so it will not redial when the exit lets it go.
+    let mut first = connect(session.url.clone(), &first_config)
+        .await
+        .expect("connect()");
+    wait_for(&mut first_rx, "the first client's session", is_session_up).await;
+    wait_for(&mut share_rx, "the exit's first session", is_session_up).await;
+    echo_through(&mut first, 20).await;
+
+    // A second client on the same link takes its place, and carries 5.
+    let mut second = connect(session.url.clone(), &second_config)
+        .await
+        .expect("connect()");
+    wait_for(&mut second_rx, "the second client's session", is_session_up).await;
+    wait_for(&mut share_rx, "the exit's second session", is_session_up).await;
+    wait_for(&mut share_rx, "the first session's end", is_session_ended).await;
+    echo_through(&mut second, 5).await;
+    let exit_sessions: Vec<u32> = session
+        .record
+        .snapshot()
+        .unwrap()
+        .steps_of(StepKind::SessionUp)
+        .filter_map(|s| s.session)
+        .collect();
+    let [replaced, last] = exit_sessions[..] else {
+        panic!("two sessions at the exit: {exit_sessions:?}");
+    };
+
+    // The share stops with the second session up.
+    let exit_record = session.record.clone();
+    session.stop().await;
+    assert_eq!(
+        samples_and_ends(&exit_told),
+        [
+            format!("sample Some({replaced})/None tx 20000 rx 20000"),
+            format!("end Some({replaced})/None replaced"),
+            format!("sample Some({last})/None tx 5000 rx 5000"),
+            "close".to_string(),
+        ],
+        "the exit's record"
+    );
+    let close = exit_record.snapshot().unwrap().close.unwrap();
+    assert_eq!((close.tx_bytes, close.rx_bytes), (25_000, 25_000));
+
+    // The second client hears the exit's close once it reads its tunnel.
+    // Awake only now: a keepalive probe would have been one more packet for
+    // the exit to count and echo.
+    set_knob(&second, 10);
+    let reader = tokio::spawn(async move { while second.transport.next().await.is_some() {} });
+    wait_for(&mut second_rx, "the second client's redial", is_redial).await;
+    assert_eq!(
+        samples_and_ends(&second_told),
+        [
+            "sample None/Some(0) tx 5000 rx 5000",
+            "end None/Some(0) peer_closed"
+        ],
+        "the second client's record"
+    );
+    second.cancel.cancel();
+    reader.abort();
+
+    // The first client stops: its session was closed under it, which it
+    // had not noticed (nothing read its tunnel), so the stop ends it.
+    first.stopper.stop().await;
+    assert_eq!(
+        samples_and_ends(&first_told),
+        [
+            "sample None/Some(0) tx 20000 rx 20000",
+            "end None/Some(0) local_shutdown",
+            "close"
+        ],
+        "the first client's record"
     );
 }

@@ -368,6 +368,26 @@ disable; the FFI when the app passes `record_dir` to `connect`/`connect_utun`/
   not the run; sample rates are per session (none on a session's first
   sample); the close's `tx_bytes`/`rx_bytes` are the run's total over all its
   sessions, read from their counters at close.
+- A session's last sample: besides the timer's, every session is sampled
+  once more as it ends, so its last sample carries its final totals and a
+  session shorter than `sample_interval` still has one. It goes into the
+  record just ahead of the session's `session_end` (`SessionMeters::end_step`
+  takes it through `Recorder::last_sample`, in both roles and whatever ended
+  the session), and a subscriber is told in that order: one that lets go of
+  a session at its `session_end` has its totals by then. A session still up
+  when the record closes has no `session_end` in it (an exit that stops
+  closes its record before its sessions have wound down; the CLI closing a
+  run its host would not take), so the record samples it itself just ahead
+  of the close (`finish`, with what `Recorder::count_traffic` was given for
+  it). Exactly one last sample a session: judged under the record's lock,
+  where the close is judged, and no sample of that session follows it in
+  the record. For that the record's count of a session belongs to the
+  session's meters (`SessionMeters.counting`), not to its sampler task,
+  which ends the moment the session is cancelled. `sample_interval` zero
+  switches all of it off. Nothing in the format changed: these are ordinary
+  `sample` entries, the last one's rate over whatever was left of an
+  interval. A timer sample that another task produced at the same moment
+  may reach a subscriber a hair after the last one, with totals no larger.
 - How a session ends: a deliberate end closes its QUIC connection with
   application code 0 (a client stopping, an exit stopping or taking a newer
   client, a transport's drop); an end that found the session dead closes it
@@ -399,9 +419,13 @@ disable; the FFI when the app passes `record_dir` to `connect`/`connect_utun`/
 - e2e coverage: `cargo test -p spora-lab --test record`; session endings:
   `cargo test -p spora-core --test session_end` (both ends' records over a
   loopback relay: leaves with traffic in flight both ways, one-way loss, a
-  failing exit handler, a process exiting right after `stopper.stop()`;
-  ~1 min) and the `cli_vpn` lab suite (a SIGTERM'd `spora use` → the
-  sharer's record says `peer_closed` and closes `closed_by_peer`).
+  failing exit handler, a process exiting right after `stopper.stop()`, and
+  the last sample of sessions shorter than the sample interval: replaced,
+  closed by the peer, up when the share stopped, each with exact totals
+  and told to a subscriber ahead of the end; ~1 min) and the `cli_vpn` lab
+  suite (a SIGTERM'd `spora use` → the sharer's record says `peer_closed`
+  and closes `closed_by_peer`). Unit tests of the last sample:
+  `cargo test -p spora-core --lib -- last_sample sampled`.
 
 ### Relay access (`spora-service::access`, spec S1/S3/S6)
 

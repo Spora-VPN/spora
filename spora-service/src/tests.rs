@@ -1890,3 +1890,54 @@ fn a_registration_made_before_device_identities_is_forgotten() {
     assert!(st.upload_enabled, "the user's switch stays");
     drop(t);
 }
+
+#[test]
+fn the_windows_apps_newest_version_is_asked_without_a_device() {
+    let e = env();
+    let api = Api::new(&[e.server.base()], "0.1.0-test").unwrap();
+    assert_eq!(api.latest_windows_app().unwrap(), None);
+    e.server.state().windows_app = Some(" 0.3.4 ".into());
+    assert_eq!(api.latest_windows_app().unwrap().as_deref(), Some("0.3.4"));
+    e.server.state().windows_app = Some(String::new());
+    assert_eq!(api.latest_windows_app().unwrap(), None);
+
+    // Nothing registered for it, and no token sent with it, even by a
+    // process that holds a registration.
+    let t = e.open();
+    t.set_upload_enabled(true).unwrap();
+    t.upload_now().unwrap();
+    assert_eq!(api.latest_windows_app().unwrap(), None);
+    let asked: Vec<Req> = e
+        .server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/updates/windows")
+        .collect();
+    assert_eq!(asked.len(), 4);
+    assert!(asked.iter().all(|r| r.token.is_none() && !r.authorized));
+    assert_eq!(e.server.state().devices.len(), 1);
+}
+
+#[test]
+fn the_windows_apps_newest_version_fails_over_and_reports_refusals() {
+    let e = env();
+    let down = FakeServer::start();
+    let dead = down.base();
+    drop(down);
+    e.server.state().windows_app = Some("0.3.4".into());
+    let api = Api::new(&[dead, e.server.base()], "0.1.0-test").unwrap();
+    assert_eq!(api.latest_windows_app().unwrap().as_deref(), Some("0.3.4"));
+
+    e.server
+        .state()
+        .path_status
+        .insert("/v1/updates/windows".into(), (404, "not_found".into()));
+    match api.latest_windows_app() {
+        Err(ApiError::Status {
+            status: 404, code, ..
+        }) => {
+            assert_eq!(code.as_deref(), Some("not_found"))
+        }
+        other => panic!("{other:?}"),
+    }
+}

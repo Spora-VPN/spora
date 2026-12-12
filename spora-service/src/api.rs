@@ -191,6 +191,11 @@ struct MeBody {
 }
 
 #[derive(Deserialize)]
+struct LatestBody {
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct UploadBody {
     length: u64,
     #[serde(default)]
@@ -374,6 +379,22 @@ impl Api {
             device: me.device,
             telemetry_required: me.telemetry_required,
         })
+    }
+
+    /// `GET /v1/updates/windows`: the newest version of the Windows app the
+    /// website offers, `None` when there is none. Asked without a device:
+    /// no token goes with it, so it works before (and without) a
+    /// registration. The version is the server's text, for the caller to
+    /// compare with its own.
+    pub fn latest_windows_app(&self) -> Result<Option<String>, ApiError> {
+        let a = self.request("GET", "/v1/updates/windows", None, Payload::None)?;
+        if a.status != 200 {
+            return Err(status_error(&a));
+        }
+        let b: LatestBody = parse(&a)?;
+        Ok(b.version
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()))
     }
 
     /// `GET /v1/relays`: the relays this device is to write into new shares,

@@ -80,6 +80,8 @@ pub(crate) struct FakeState {
     pub(crate) no_token: bool,
     /// The relay tokens minted so far (`value` of each answer).
     pub(crate) minted: Vec<String>,
+    /// What `GET /v1/updates/windows` names as the newest Windows app.
+    pub(crate) windows_app: Option<String>,
     next: u32,
 }
 
@@ -397,6 +399,8 @@ fn route(
             }
             None => err(401, "not_authenticated"),
         },
+        // Anyone may ask: the server reads no token here.
+        ("GET", "/v1/updates/windows") => (200, serde_json::json!({ "version": st.windows_app })),
         ("GET", "/v1/devices/me") => match device(st, headers) {
             Some(d) => (
                 200,

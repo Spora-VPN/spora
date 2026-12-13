@@ -5,14 +5,22 @@
 #   - every log line naming a flow's address logs on spora's flow target
 #     (`FLOW_TARGET` = "spora_core::flow", lib.rs), which spora keeps off its
 #     diagnostic log file; the socket-cap warning is split into an
-#     address-free warning plus the latest refused SYN on that target.
+#     address-free warning plus the latest refused SYN on that target,
+#   - smoltcp 0.14 instead of upstream's 0.12. 0.12 restarts a socket's
+#     retransmission timer only once everything sent is acknowledged, so in
+#     a long transfer it fires every RTO and resends the whole window
+#     (smoltcp PR 1018, in 0.13); its fast retransmit also resent the whole
+#     window, where 0.14's resends one segment. On a slow, deep-buffered
+#     uplink the share's downloads collapsed to a fraction of the link,
+#     most of what reached the client sent twice (spora-lab's mobile_uplink
+#     suite: 8 downloads on 3 Mbit/s, 0.4-0.8 Mbit/s on 0.12, 2.0-2.4 on 0.14).
 # See git history for the exact diffs from upstream 0.2.0. Library only — the
 # upstream example and its dev-dependencies are not vendored.
 [package]
 name = "netstack-smoltcp"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.75.0"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 description = "Vendored netstack-smoltcp: TUN packets <-> TCP streams / UDP packets, smoltcp backend."
 publish = false
@@ -25,9 +33,13 @@ path = "src/lib.rs"
 etherparse = "0.16"
 futures = "0.3"
 rand = "0.8"
-smoltcp = { version = "0.12", default-features = false, features = [
+# auto-icmp-echo-reply: 0.12 always answered echo requests; from 0.13 only
+# with this feature (a default one). The client's keepalive pings the share's
+# netstack, and without an answer it declares an idle tunnel dead.
+smoltcp = { version = "0.14", default-features = false, features = [
     "std", "log", "medium-ip", "proto-ipv4", "proto-ipv6",
     "socket-icmp", "socket-udp", "socket-tcp", "socket-tcp-cubic",
+    "auto-icmp-echo-reply",
 ] }
 spin = "0.9"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }

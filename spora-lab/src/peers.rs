@@ -448,6 +448,36 @@ impl ClientHandle {
         recv_result(rx, timeout, "tcp download")
     }
 
+    /// `flows` parallel downloads from `server` (the wan SOURCE service) for
+    /// `duration`, with an echo to `echo` every 200 ms alongside (see
+    /// [`TrafficCmd::TcpDownloadParallel`]). Blocks up to `duration` + 30 s.
+    pub fn tcp_download_parallel(
+        &self,
+        server: impl Into<SocketAddr>,
+        flows: usize,
+        duration: Duration,
+        opts: TcpOpts,
+        echo: Option<SocketAddr>,
+    ) -> Result<crate::traffic::ParallelStats, String> {
+        let server = server.into();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmds
+            .send(TrafficCmd::TcpDownloadParallel {
+                server,
+                flows,
+                duration,
+                opts,
+                echo,
+                respond: tx,
+            })
+            .map_err(|_| "client traffic pump is gone".to_string())?;
+        recv_result(
+            rx,
+            duration + Duration::from_secs(30),
+            "parallel tcp download",
+        )
+    }
+
     /// Upload `bytes` over TCP to `server` (the wan SINK service, v4 or v6)
     /// through the tunnel; blocks up to `timeout`. `BulkStats::elapsed` runs
     /// from the first send to the sink's verified byte-count ack.

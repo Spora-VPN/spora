@@ -96,6 +96,49 @@ impl BulkStats {
     }
 }
 
+/// What [`TrafficCmd::TcpDownloadParallel`] measured: a speed test's view
+/// of the tunnel — total goodput of several flows over a fixed window, its
+/// per-second shape, and the round trip of an echo sent alongside (latency
+/// under load).
+#[derive(Debug, Clone)]
+pub struct ParallelStats {
+    /// Payload bytes received over all flows within the window.
+    pub bytes: usize,
+    /// The measuring window (from the first SYN to the deadline).
+    pub elapsed: std::time::Duration,
+    /// Flows that completed the handshake.
+    pub established: usize,
+    /// Payload bytes received in each whole second of the window.
+    pub per_sec: Vec<usize>,
+    /// Payload bytes each flow received within the window, in the order the
+    /// flows were opened.
+    pub per_flow: Vec<usize>,
+    /// TCP payload bytes that arrived from the server, duplicates included:
+    /// `1 - bytes / arrived` is the share of the link the senders wasted on
+    /// data the client already had.
+    pub arrived: usize,
+    pub echo_sent: usize,
+    /// Round trips of the echoes that came back, sorted.
+    pub echo_rtts: Vec<std::time::Duration>,
+}
+
+impl ParallelStats {
+    pub fn throughput_mbps(&self) -> f64 {
+        (self.bytes as f64 * 8.0) / self.elapsed.as_secs_f64() / 1_000_000.0
+    }
+    pub fn echo_p(&self, p: f64) -> std::time::Duration {
+        percentile(&self.echo_rtts, p)
+    }
+    /// Jain's fairness index over the flows' bytes: 1 when every flow got the
+    /// same, 1/n when one flow got everything.
+    pub fn fairness(&self) -> f64 {
+        let n = self.per_flow.len() as f64;
+        let sum: f64 = self.per_flow.iter().map(|&b| b as f64).sum();
+        let sq: f64 = self.per_flow.iter().map(|&b| (b as f64) * (b as f64)).sum();
+        if sq == 0.0 { 0.0 } else { sum * sum / (n * sq) }
+    }
+}
+
 /// Per-command knobs for the smoltcp TCP socket used by [`TrafficCmd::TcpDownload`]
 /// / [`TrafficCmd::TcpUpload`]. The defaults match the long-standing
 /// [`TrafficCmd::TcpBulk`] behavior (64 KiB buffers, `CongestionControl::None`);
@@ -148,6 +191,18 @@ pub enum TrafficCmd {
         bytes: usize,
         opts: TcpOpts,
         respond: tokio::sync::oneshot::Sender<Result<BulkStats, String>>,
+    },
+    /// `flows` parallel downloads from the wan TCP source service over one
+    /// client stack for `duration` (a speed test's shape: each flow asks
+    /// for far more than the window can carry and is reset at the
+    /// deadline), with a UDP echo to `echo` every 200 ms while they run.
+    TcpDownloadParallel {
+        server: std::net::SocketAddr,
+        flows: usize,
+        duration: Duration,
+        opts: TcpOpts,
+        echo: Option<std::net::SocketAddr>,
+        respond: tokio::sync::oneshot::Sender<Result<ParallelStats, String>>,
     },
     /// CPU time of the PUMP THREAD (`CLOCK_THREAD_CPUTIME_ID`). Handled
     /// inline on the pump task, so on the lab's current-thread host runtimes
@@ -322,6 +377,22 @@ impl TrafficPump {
                     Err("transport is closed".to_string())
                 } else {
                     self.tcp_upload(server, bytes, &opts).await
+                };
+                let _ = respond.send(result);
+            }
+            TrafficCmd::TcpDownloadParallel {
+                server,
+                flows,
+                duration,
+                opts,
+                echo,
+                respond,
+            } => {
+                let result = if self.dead {
+                    Err("transport is closed".to_string())
+                } else {
+                    self.tcp_download_parallel(server, flows, duration, &opts, echo)
+                        .await
                 };
                 let _ = respond.send(result);
             }
@@ -929,6 +1000,180 @@ impl TrafficPump {
         }
     }
 
+    /// See [`TrafficCmd::TcpDownloadParallel`].
+    async fn tcp_download_parallel(
+        &mut self,
+        server: SocketAddr,
+        flows: usize,
+        duration: Duration,
+        opts: &TcpOpts,
+        echo: Option<SocketAddr>,
+    ) -> Result<ParallelStats, String> {
+        use smoltcp::socket::tcp;
+        use smoltcp::wire::IpAddress;
+
+        const MAX_IDLE: Duration = Duration::from_millis(20);
+        const ECHO_EVERY: Duration = Duration::from_millis(200);
+        // Far more than any window can carry: the deadline ends each flow.
+        const ASK: u64 = 1 << 34;
+
+        let flows = flows.max(1);
+        let ports: Vec<u16> = (0..flows).map(|_| self.alloc_port()).collect();
+        let (mut device, mut iface, mut sockets, first) = tcp_session(server, ports[0], opts)?;
+        let mut handles = vec![first];
+        for &port in &ports[1..] {
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; opts.recv_buf]),
+                tcp::SocketBuffer::new(vec![0; opts.send_buf]),
+            );
+            if opts.cubic {
+                sock.set_congestion_control(tcp::CongestionControl::Cubic);
+            }
+            let h = sockets.add(sock);
+            sockets
+                .get_mut::<tcp::Socket>(h)
+                .connect(
+                    iface.context(),
+                    (IpAddress::from(server.ip()), server.port()),
+                    port,
+                )
+                .map_err(|e| format!("tcp connect: {e}"))?;
+            handles.push(h);
+        }
+        let echo_port = self.alloc_port();
+        let nonce = fresh_nonce();
+        let mut echo_sent_at: Vec<std::time::Instant> = Vec::new();
+        let mut echo_got: Vec<bool> = Vec::new();
+        let mut echo_rtts: Vec<Duration> = Vec::new();
+        let mut next_echo = tokio::time::Instant::now() + ECHO_EVERY;
+
+        let mut requested = vec![false; flows];
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut received = 0usize;
+        let mut arrived = 0usize;
+        let start = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + duration;
+        let secs = duration.as_secs().max(1) as usize;
+        let mut per_sec = vec![0usize; secs];
+        let mut per_flow = vec![0usize; flows];
+        let mut reasm = Reassembler::default();
+        let lo = ports[0];
+        let hi = ports[flows - 1];
+
+        loop {
+            iface.poll(SmolInstant::now(), &mut device, &mut sockets);
+            while let Some(frame) = device.tx.pop_front() {
+                self.transport
+                    .send(frame)
+                    .await
+                    .map_err(|e| format!("parallel download: transport send: {e}"))?;
+            }
+            for (i, &h) in handles.iter().enumerate() {
+                let sock = sockets.get_mut::<tcp::Socket>(h);
+                if !requested[i] && sock.can_send() {
+                    sock.send_slice(&ASK.to_be_bytes())
+                        .map_err(|e| format!("parallel download: request: {e}"))?;
+                    requested[i] = true;
+                }
+                while sock.can_recv() {
+                    let n = sock
+                        .recv_slice(&mut scratch)
+                        .map_err(|e| format!("parallel download recv: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    received += n;
+                    per_flow[i] += n;
+                    let sec = (start.elapsed().as_secs() as usize).min(secs - 1);
+                    per_sec[sec] += n;
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if let Some(echo) = echo
+                && now >= next_echo
+            {
+                let seq = echo_sent_at.len() as u32;
+                let pkt = build_echo_request(echo_port, echo, seq, nonce, 64);
+                self.transport
+                    .send(pkt)
+                    .await
+                    .map_err(|e| format!("parallel download: echo send: {e}"))?;
+                echo_sent_at.push(std::time::Instant::now());
+                echo_got.push(false);
+                next_echo = now + ECHO_EVERY;
+            }
+
+            let mut delay = iface
+                .poll_delay(SmolInstant::now(), &sockets)
+                .map(|d| Duration::from_micros(d.total_micros()))
+                .unwrap_or(MAX_IDLE)
+                .min(MAX_IDLE);
+            if echo.is_some() {
+                delay = delay.min(next_echo.saturating_duration_since(now));
+            }
+            delay = delay.min(deadline.saturating_duration_since(now));
+            if delay.is_zero() {
+                continue;
+            }
+
+            tokio::select! {
+                pkt = self.transport.next() => match pkt {
+                    Some(Ok(p)) => {
+                        if let Some(full) = reasm.push(p) {
+                            if let Some(e) = echo
+                                && let Some(seq) = match_echo_reply(&full, e, echo_port, nonce)
+                            {
+                                let seq = seq as usize;
+                                if seq < echo_got.len() && !echo_got[seq] {
+                                    echo_got[seq] = true;
+                                    echo_rtts.push(echo_sent_at[seq].elapsed());
+                                }
+                            } else if (lo..=hi).any(|p| is_session_tcp(&full, server, p)) {
+                                arrived += tcp_payload_len(&full);
+                                device.rx.push_back(full);
+                            }
+                        }
+                    }
+                    Some(Err(e)) => log::warn!("parallel download: transport error: {e}"),
+                    None => {
+                        self.dead = true;
+                        return Err(format!(
+                            "transport closed mid-download ({received} bytes in)"
+                        ));
+                    }
+                },
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+
+        let elapsed = start.elapsed();
+        let established = requested.iter().filter(|r| **r).count();
+        // Reset every flow (the share-side netstack then drops its sockets)
+        // and push the RSTs out.
+        for &h in &handles {
+            sockets.get_mut::<tcp::Socket>(h).abort();
+        }
+        iface.poll(SmolInstant::now(), &mut device, &mut sockets);
+        while let Some(frame) = device.tx.pop_front() {
+            let _ = self.transport.send(frame).await;
+        }
+        echo_rtts.sort_unstable();
+        Ok(ParallelStats {
+            bytes: received,
+            elapsed,
+            established,
+            per_sec,
+            per_flow,
+            arrived,
+            echo_sent: echo_sent_at.len(),
+            echo_rtts,
+        })
+    }
+
     /// One abandoned inner TCP connection (see
     /// [`TrafficCmd::TcpAbortedConnect`]): SYN toward `server`, and the
     /// moment the handshake completes, close — FIN, the shape of an app
@@ -1373,6 +1618,23 @@ fn match_echo_reply(pkt: &[u8], server: SocketAddr, local_port: u16, nonce: u64)
         return None;
     }
     Some(u32::from_be_bytes(payload[0..4].try_into().unwrap()))
+}
+
+/// TCP payload length of an IPv4 or IPv6 (no extension headers) TCP packet.
+fn tcp_payload_len(pkt: &[u8]) -> usize {
+    let (ip_hdr, total) = match pkt.first().map(|b| b >> 4) {
+        Some(4) if pkt.len() >= 20 => (
+            ((pkt[0] & 0x0f) as usize) * 4,
+            u16::from_be_bytes([pkt[2], pkt[3]]) as usize,
+        ),
+        Some(6) if pkt.len() >= 40 => (40, 40 + u16::from_be_bytes([pkt[4], pkt[5]]) as usize),
+        _ => return 0,
+    };
+    if pkt.len() < ip_hdr + 13 {
+        return 0;
+    }
+    let tcp_hdr = ((pkt[ip_hdr + 12] >> 4) as usize) * 4;
+    total.min(pkt.len()).saturating_sub(ip_hdr + tcp_hdr)
 }
 
 /// True if `pkt` is an IP/TCP segment belonging to the in-flight bulk

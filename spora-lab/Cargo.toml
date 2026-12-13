@@ -14,7 +14,7 @@ futures-util = "0.3.31"
 log = "0.4.22"
 env_logger = "0.11"
 etherparse = "0.16.0"
-smoltcp = { version = "0.12", default-features = false, features = [
+smoltcp = { version = "0.14", default-features = false, features = [
     "std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic",
 ] }
 url = "2.5.7"
@@ -127,4 +127,10 @@ harness = false
 # by nothing at all when the forwarder is off.
 [[test]]
 name = "dns"
+harness = false
+
+# A sharer on a slow, deep-buffered mobile uplink: the netstack's retransmission
+# (smoltcp 0.14) under parallel downloads.
+[[test]]
+name = "mobile_uplink"
 harness = false

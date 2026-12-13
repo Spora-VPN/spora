@@ -1234,6 +1234,57 @@ mod tests {
         cancel.cancel();
     }
 
+    /// The netstack itself answers the client's keepalive: smoltcp's
+    /// automatic echo reply, which from smoltcp 0.13 is a feature of its own
+    /// (`auto-icmp-echo-reply`, in the vendored crate's list). Unanswered,
+    /// the keepalive declares an idle tunnel dead; a busy one hides it, since
+    /// any inbound packet counts as the peer being there.
+    #[tokio::test]
+    async fn the_netstack_answers_the_keepalive() {
+        use crate::transport::keepalive::{
+            KeepAliveConfig, KeepAliveMode, KeepAliveTransport, LinkCounters,
+        };
+        use crate::transport::mock::mock_transport_pair;
+
+        let _ = env_logger::builder().is_test(true).try_init();
+        let (client, share) = mock_transport_pair();
+        let cancel = CancellationToken::new();
+        let cancel_inner = cancel.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel(Box::new(share), None, cancel_inner, false, None, None).await;
+        });
+
+        let counters = Arc::new(LinkCounters::default());
+        let cfg = KeepAliveConfig {
+            mode: KeepAliveMode::Periodic {
+                interval: Duration::from_millis(100),
+                recv_timeout: None,
+            },
+            counters: Some(counters.clone()),
+            ..Default::default()
+        };
+        let mut keepalive = KeepAliveTransport::new(Box::new(client), cfg);
+        // The probes go out, and their answers are counted, as the stream is
+        // polled.
+        let answered = tokio::time::timeout(Duration::from_secs(3), async {
+            while counters.probes_answered.load(Ordering::Relaxed) == 0 {
+                if keepalive.next().await.is_none() {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        assert_eq!(
+            answered,
+            Ok(true),
+            "no keepalive probe answered ({} sent)",
+            counters.probes_sent.load(Ordering::Relaxed)
+        );
+
+        cancel.cancel();
+    }
+
     /// IPv4 UDP `payload` from the client's inner address to the DNS
     /// forwarder's synthetic address.
     fn dns_query_packet(src_port: u16, payload: &[u8]) -> Vec<u8> {

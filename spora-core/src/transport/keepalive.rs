@@ -1,4 +1,5 @@
 use crate::record::{Fault, Reason, Recorder, StepKind};
+use crate::traffic::TrafficHistory;
 use crate::{IpTransport, STATS_LOG_TARGET};
 use futures_util::{Sink, Stream};
 use log::{debug, info, trace, warn};
@@ -124,6 +125,9 @@ pub struct KeepAliveConfig {
     /// Where to accumulate traffic and probe counters, for whoever is keeping
     /// a diagnostic record. `None` skips the bookkeeping entirely.
     pub counters: Option<Arc<LinkCounters>>,
+    /// Where to add the same traffic second by second, for an app's activity
+    /// strip (`Config::traffic`). `None` skips it.
+    pub traffic: Option<TrafficHistory>,
     /// Where to write the verdicts this layer reaches — chiefly the peer
     /// going quiet. Nobody else can see that one: from the outside, a tunnel
     /// killed by silence and one killed by an error look identical.
@@ -150,6 +154,7 @@ impl Default for KeepAliveConfig {
             inbound_grace: INBOUND_GRACE,
             active_window: None,
             counters: None,
+            traffic: None,
             recorder: None,
             on_dead: None,
         }
@@ -691,6 +696,9 @@ impl Stream for KeepAliveTransport {
                         c.rx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                     }
                 }
+                if !reply && let Some(t) = this.cfg.traffic.as_ref() {
+                    t.add(pkt.len());
+                }
                 this.on_inbound();
                 Poll::Ready(Some(Ok(pkt)))
             }
@@ -750,6 +758,9 @@ impl Sink<Vec<u8>> for KeepAliveTransport {
         if let Some(c) = this.cfg.counters.as_ref() {
             c.tx_pkts.fetch_add(1, Ordering::Relaxed);
             c.tx_bytes.fetch_add(item.len() as u64, Ordering::Relaxed);
+        }
+        if let Some(t) = this.cfg.traffic.as_ref() {
+            t.add(item.len());
         }
         this.on_outbound();
         let res = Pin::new(&mut this.inner).start_send(item);

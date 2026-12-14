@@ -11,6 +11,7 @@ mod reassembly;
 pub mod record;
 pub mod server;
 pub mod signal;
+pub mod traffic;
 pub mod transport;
 pub mod tun_util;
 
@@ -373,6 +374,10 @@ pub struct Config {
     /// the default, [`DEFAULT_TCP_PARK_POOL`] (4). With 0 nothing is parked
     /// and no client reaches the share through its TCP relays.
     pub tcp_park_pool: usize,
+    /// Where to count this run's tunnel traffic second by second, for an
+    /// app's activity strip (see [`traffic`]). `None` — the default — counts
+    /// nothing. One per run: every session of the run adds to it.
+    pub traffic: Option<traffic::TrafficHistory>,
 }
 
 /// [`Config::tcp_park_pool`]'s default.
@@ -393,6 +398,7 @@ impl Default for Config {
             record: None,
             relay_token: None,
             tcp_park_pool: DEFAULT_TCP_PARK_POOL,
+            traffic: None,
         }
     }
 }
@@ -1776,6 +1782,7 @@ fn spawn_responder_tunnel(
         },
         active_window: Some(active_window),
         counters: Some(meters.counters.clone()),
+        traffic: config.traffic.clone(),
         recorder: Some(rec.clone()),
         on_dead: Some(meters.on_dead()),
         ..Default::default()
@@ -2368,6 +2375,7 @@ async fn dial_initiator(
         response_timeout: config.timings.keepalive_response_timeout,
         inbound_grace: config.timings.keepalive_inbound_grace,
         counters: Some(meters.counters.clone()),
+        traffic: config.traffic.clone(),
         recorder: Some(rec.clone()),
         on_dead: Some(meters.on_dead()),
         ..Default::default()

@@ -6,6 +6,7 @@ use crate::ConnectError::InvalidUrl;
 use log::info;
 use once_cell::sync::Lazy;
 use spora_core::record::{NetworkFeed, NetworkState, RecordConfig};
+use spora_core::traffic::TrafficHistory;
 use spora_core::tun_util;
 use std::collections::HashMap;
 use std::fmt::Formatter;
@@ -137,6 +138,9 @@ struct TunnelSession {
     task: JoinHandle<()>,
     keepalive_knob: Arc<AtomicU64>,
     keepalive_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+    /// The run's traffic, for the app's activity strip
+    /// ([`traffic_activity`]).
+    traffic: TrafficHistory,
 }
 
 struct ShareSessionEntry {
@@ -148,6 +152,9 @@ struct ShareSessionEntry {
     /// The session's DNS forwarder (see spora-core's `dns`), so the app can
     /// hand it the device's resolvers (`set_share_dns_servers`).
     dns: Arc<spora_core::dns::DnsForwarder>,
+    /// The share's traffic, for the app's activity strip
+    /// ([`traffic_activity`]).
+    traffic: TrafficHistory,
 }
 
 static SHARE_SESSIONS: Lazy<Mutex<HashMap<i32, ShareSessionEntry>>> =
@@ -472,12 +479,14 @@ pub fn start_share(
     // fallback answers until the app supplies the network's resolvers via
     // `set_share_dns_servers`.
     let dns = spora_core::dns::DnsForwarder::system();
+    let traffic = TrafficHistory::new();
     let mut config = spora_core::Config {
         protector: protector.and_then(wrap_protector),
         conn_log,
         dns_forwarder: Some(dns.clone()),
         record: record_config(record_dir),
         relay_token: svc.relay_token(),
+        traffic: Some(traffic.clone()),
         ..spora_core::Config::default()
     };
     if !stun_servers.is_empty() {
@@ -507,6 +516,7 @@ pub fn start_share(
             task,
             share_id,
             dns,
+            traffic,
         },
     );
 
@@ -596,6 +606,36 @@ pub fn set_share_dns_servers(handle: i32, servers: Vec<String>) -> Result<(), Tu
     Ok(())
 }
 
+/// The activity strip of a running share or connection (the handle
+/// `start_share`, `connect` or `connect_utun` returned): one bar for each of
+/// its last `bars` whole seconds (at most 600), oldest first. 0 = idle (the
+/// strip draws a dot), 1, 2 and 3 = a bar of 30%, 60% and the full height
+/// (spora-core's `traffic::activity_levels`: a log scale over the window,
+/// with a floor). Seconds before the run began are idle. Cheap — no I/O, no
+/// waiting — so call it on the main thread once a second while the strip is
+/// on screen. A stopped run's handle is `InvalidHandle`.
+#[uniffi::export]
+pub fn traffic_activity(handle: i32, bars: u32) -> Result<Vec<u8>, TunnelError> {
+    // One table at a time: never one lock held while taking the other.
+    let tunnel = lock(&SESSIONS).get(&handle).map(|s| s.traffic.clone());
+    let traffic = match tunnel {
+        Some(t) => t,
+        None => lock(&SHARE_SESSIONS)
+            .get(&handle)
+            .map(|s| s.traffic.clone())
+            .ok_or(TunnelError::InvalidHandle)?,
+    };
+    Ok(traffic.activity(bars as usize))
+}
+
+/// The activity strip's bars for per-second byte counts, oldest first:
+/// the mapping [`traffic_activity`] applies, for an app's demo and debug
+/// states (which draw made-up traffic) to go through the same one.
+#[uniffi::export]
+pub fn activity_levels(per_second: Vec<u64>) -> Vec<u8> {
+    spora_core::traffic::activity_levels(&per_second)
+}
+
 /// Stops the share session associated with the given handle.
 #[uniffi::export]
 pub fn stop_share(handle: i32) -> Result<(), TunnelError> {
@@ -670,10 +710,12 @@ pub fn connect(
         }) as Arc<dyn Fn(u16) + Send + Sync>
     });
 
+    let traffic = TrafficHistory::new();
     let config = spora_core::Config {
         protector: wrap_protector(protector),
         mtu_callback: mtu_cb,
         record: record_config(record_dir),
+        traffic: Some(traffic.clone()),
         ..spora_core::Config::default()
     };
 
@@ -707,6 +749,7 @@ pub fn connect(
             task,
             keepalive_knob,
             keepalive_waker,
+            traffic,
         },
     );
 
@@ -756,11 +799,13 @@ pub fn connect_utun(
     // tunnel — so the Apple client passes a protector that binds each socket to
     // the physical interface (IP_BOUND_IF). Without it the relay dial routes back
     // into the tunnel and dead-locks.
+    let traffic = TrafficHistory::new();
     let config = spora_core::Config {
         protector: protector.and_then(wrap_protector),
         mtu_callback: mtu_cb,
         event_hook: wrap_event_hook(event_callback),
         record: record_config(record_dir),
+        traffic: Some(traffic.clone()),
         ..spora_core::Config::default()
     };
 
@@ -793,6 +838,7 @@ pub fn connect_utun(
             task,
             keepalive_knob,
             keepalive_waker,
+            traffic,
         },
     );
 
@@ -944,6 +990,7 @@ mod tests {
             task: RUNTIME.spawn(async {}),
             keepalive_knob: Arc::new(AtomicU64::new(knob)),
             keepalive_waker: Arc::new(Mutex::new(None)),
+            traffic: TrafficHistory::new(),
         }
     }
 
@@ -1085,6 +1132,8 @@ mod tests {
         // the exported calls keep the table (and the service) in step
         let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         lock(&SESSIONS).insert(handle, tunnel(20));
+        lock(&SESSIONS)[&handle].traffic.add(500_000);
+        assert_eq!(traffic_activity(handle, 3).unwrap().len(), 3);
         set_keepalive(handle, 0).unwrap();
         assert!(all_dormant(&lock(&SESSIONS)));
         set_keepalive(handle, 20).unwrap();
@@ -1113,10 +1162,16 @@ mod tests {
                 task: RUNTIME.spawn(async {}),
                 share_id: [9; 8],
                 dns: spora_core::dns::DnsForwarder::system(),
+                traffic: TrafficHistory::new(),
             },
         );
         set_share_dns_servers(handle, vec!["192.0.2.53".into(), "nonsense".into()]).unwrap();
+        assert_eq!(traffic_activity(handle, 5).unwrap(), vec![0; 5]);
         stop_share(handle).unwrap();
+        assert!(matches!(
+            traffic_activity(handle, 5),
+            Err(TunnelError::InvalidHandle)
+        ));
         assert!(matches!(
             stop_share(handle),
             Err(TunnelError::InvalidHandle)

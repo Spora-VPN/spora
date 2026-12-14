@@ -427,6 +427,24 @@ disable; the FFI when the app passes `record_dir` to `connect`/`connect_utun`/
   and closes `closed_by_peer`). Unit tests of the last sample:
   `cargo test -p spora-core --lib -- last_sample sampled`.
 
+### Activity strip (`spora-core/src/traffic.rs`)
+
+The apps' strip of thin bars under a live share or connection draws the
+run's real traffic. `Config.traffic: Option<TrafficHistory>` (default
+`None`, nothing counted): the keepalive layer adds every tunnel packet's
+length, both ways, to a ring of 600 wall-clock seconds (the bytes
+`LinkCounters` count, so the layer's own probes stay out; wall clock, so a
+device that slept shows the sleep as idle). One per run, shared by its
+sessions; adding is a compare-and-swap on one slot, fine on the packet path.
+`activity_levels` is the one mapping every app draws: per bar 0 = idle (under
+256 B/s, a dot), 1/2/3 = 30/60/100%, on a log scale from 1 kB/s to the
+window's busiest second but never under 256 kB/s, cut at 50% and 80%. FFI:
+`traffic_activity(handle, bars)` for a share or a connection's handle (no I/O;
+the apps poll it once a second while the strip shows). spora-wincore keeps
+its own histories and serves the levels to its UI. Tests: `cargo test -p
+spora-core --lib traffic`, `cargo test -p spora-core --test traffic` (both
+ends of a loopback run).
+
 ### Relay access (`spora-service::access`, spec S1/S3/S6)
 
 - `GET /v1/relays` → `{relays: [{protocol, host, port}], token: {value (base64url, opaque), subject (hex cert hash), expires_at, renew_after} | null}`; registration (`POST /v1/devices`) names the device's `cert_hash` (hex). Both are cached per registration in `service.json` (`relay_access`: advice, token, last success/failure); a failed request keeps both; `token: null` (not entitled) clears the token.

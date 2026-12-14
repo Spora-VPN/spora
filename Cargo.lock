@@ -2242,6 +2242,7 @@ dependencies = [
  "lru",
  "netstack-smoltcp",
  "quinn",
+ "quinn-proto",
  "rand 0.8.7",
  "rcgen",
  "relay",

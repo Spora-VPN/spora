@@ -28,11 +28,22 @@
 //! sockets to the client (`PacedSocket` in spora-core's server.rs): about
 //! twice what it delivers, the goodput unchanged.
 //!
-//! Not gated: the round trip under load stays around a second on the deep
-//! uplink, and the downloads' shares of the link are uneven. Both are the
-//! tunnel's congestion control keeping far more in flight than the link
-//! holds, so the queue stands at the bottleneck. The RESULT lines report
-//! them (`fairness` is Jain's index over the flows' bytes).
+//! And the round trip under load (the echo's median: its request crosses
+//! the uplink to the server, its answer the tunnel). It stood near a second
+//! on the deep uplink, with the downloads' shares of the link uneven (Jain
+//! 0.58-0.93): quinn's BBR, the tunnel's congestion control then, kept up
+//! to 10 MB in flight on a link that holds about 25 KB, so the queue stood
+//! at the bottleneck. The tunnel's own controller (spora-core's
+//! `transport::cc`) keeps about one bandwidth-delay product there, and what
+//! waits beyond that waits in the QUIC carrier's queue under CoDel
+//! (`transport::egress`): 0.4 s with 8 downloads, shares within Jain
+//! 0.92-0.97. Neither does it alone: with quinn's 512 KiB datagram buffer
+//! the queue only moved there (1.2-1.5 s), and CoDel under BBR found
+//! nothing to manage (1 s). The cost is a single download on the slow
+//! uplink, 2.3 Mbit/s where it had 2.6: smoltcp recovers one loss per
+//! window by fast retransmit and any further one by a retransmission
+//! timeout of at least a second, and every drop-based queue costs it that.
+//! `fairness` in the RESULT lines is Jain's index over the flows' bytes.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -85,6 +96,8 @@ struct Gate {
     max_wasted: f64,
     /// What crossed the sharer's downlink over what reached the client.
     max_pulled_per_delivered: f64,
+    /// The echo's median round trip under load.
+    max_loaded_rtt: Duration,
 }
 
 struct Link {
@@ -286,6 +299,13 @@ fn run(name: &str, link: Link, flows: usize, window: Duration, gate: Gate) -> Re
             gate.max_pulled_per_delivered
         ));
     }
+    if r.echo_p(50.0) > gate.max_loaded_rtt {
+        return Err(format!(
+            "round trip under load {} ms, above {} ms",
+            r.echo_p(50.0).as_millis(),
+            gate.max_loaded_rtt.as_millis()
+        ));
+    }
     Ok(())
 }
 
@@ -298,9 +318,10 @@ fn measure(
     client.tcp_download_parallel(svc(TCP_SOURCE_PORT), flows, window, opts(), Some(echo))
 }
 
-/// The field case: deep-buffered 3 Mbit/s uplink, 8 flows. 2.0–2.4 Mbit/s
-/// with 5–11% duplicates; 0.4–0.8 with 70–85% before smoltcp 0.14. The
-/// sharer pulls 1.7 times what it delivers; 6.2 unpaced.
+/// The field case: deep-buffered 3 Mbit/s uplink, 8 flows. 2.5 Mbit/s with
+/// 1% duplicates, the round trip under load 0.38–0.43 s; under quinn's BBR
+/// 2.1–2.4 with 2–11% and 0.94–1.51 s; 0.4–0.8 with 70–85% before smoltcp
+/// 0.14. The sharer pulls 1.5 times what it delivers; 6.2 unpaced.
 fn uplink_deep() -> Result<(), String> {
     run(
         "uplink_deep",
@@ -315,13 +336,15 @@ fn uplink_deep() -> Result<(), String> {
             min_goodput: 1.4,
             max_wasted: 0.3,
             max_pulled_per_delivered: 3.0,
+            max_loaded_rtt: Duration::from_millis(700),
         },
     )
 }
 
-/// One flow on the deep uplink: 2.6 Mbit/s with none sent twice; 1.25–2.05
-/// with 20–46% before smoltcp 0.14. Pulled per delivered 1.13; 1.64
-/// unpaced.
+/// One flow on the deep uplink: 2.26–2.38 Mbit/s with up to 3% sent twice,
+/// the round trip under load 0.32–0.34 s; under quinn's BBR 2.6 with none,
+/// and 0.61–0.90 s (the module docs say why); 1.25–2.05 with 20–46% before
+/// smoltcp 0.14. Pulled per delivered 1.23; 1.64 unpaced.
 fn uplink_deep_one_flow() -> Result<(), String> {
     run(
         "uplink_deep_one_flow",
@@ -333,17 +356,19 @@ fn uplink_deep_one_flow() -> Result<(), String> {
         1,
         WINDOW,
         Gate {
-            min_goodput: 2.2,
+            min_goodput: 2.1,
             max_wasted: 0.1,
             max_pulled_per_delivered: 1.4,
+            max_loaded_rtt: Duration::from_millis(500),
         },
     )
 }
 
 /// A speed test's download phase as a phone's test app runs it: 16
-/// downloads for 15 s, then every one reset. The sharer pulls 2.3 times
+/// downloads for 15 s, then every one reset. The sharer pulls 2.2 times
 /// what it delivers, 17 unpaced, and the goodput is a little higher paced
-/// (2.3 Mbit/s, 1.9 unpaced).
+/// (2.3 Mbit/s, 1.9 unpaced). The round trip under load 0.41–0.45 s; under
+/// quinn's BBR 0.76–1.1 s.
 fn speed_test() -> Result<(), String> {
     run(
         "speed_test",
@@ -358,17 +383,23 @@ fn speed_test() -> Result<(), String> {
             min_goodput: 1.4,
             max_wasted: 0.3,
             max_pulled_per_delivered: 4.0,
+            max_loaded_rtt: Duration::from_millis(650),
         },
     )
 }
 
 /// A speed test's upload phase from the client: 4 uploads for 15 s, then
 /// every one reset. The exit passes the resets on to the servers, so what
-/// the sharer took from the client and had not sent yet is dropped: 0.7 MB
-/// crossed the uplink after the test, over 2 s; 3.4 MB over 10 s when the
-/// exit closed its sockets as if the client had ended its uploads. Not
-/// gated: the uploads are acknowledged ahead of the uplink (8 MB taken in
-/// the window, 5.3 sent), so the client counts more than the link carried.
+/// the sharer took from the client and had not sent yet is dropped: 0.1 MB
+/// crossed the uplink after the test, over 1 s (0.7 MB over 2 s under
+/// quinn's BBR); 3.4 MB over 10 s when the exit closed its sockets as if
+/// the client had ended its uploads. Not gated: the client counts about
+/// what the link carried (4.9 MB taken in the window, 5.3 sent), which it
+/// did not under quinn's BBR (8 MB taken): the netstack still acknowledges
+/// ahead of the uplink, but the tunnel's acknowledgements cross the uplink
+/// the uploads fill, and the client's controller then keeps about twice
+/// its rate × the minimum round trip in flight until it measures the
+/// longer one.
 fn speed_test_upload() -> Result<(), String> {
     const FLOWS: usize = 4;
     const UP_WINDOW: Duration = Duration::from_secs(15);
@@ -440,7 +471,8 @@ fn speed_test_upload() -> Result<(), String> {
 /// side downloads), so the bottleneck is the mobile downlink: 21–26 Mbit/s
 /// with up to 4% sent twice; about 17 with a third before smoltcp 0.14.
 /// Pacing leaves a fast client alone: the same goodput, pulled per
-/// delivered 1.16 (1.59 unpaced).
+/// delivered 1.16 (1.59 unpaced). The round trip under load 0.2 s; 0.79
+/// under quinn's BBR, with the same goodput (26 Mbit/s).
 fn reverse_cable_sharer() -> Result<(), String> {
     run(
         "reverse_cable_sharer",
@@ -455,6 +487,7 @@ fn reverse_cable_sharer() -> Result<(), String> {
             min_goodput: 15.0,
             max_wasted: 0.15,
             max_pulled_per_delivered: 1.35,
+            max_loaded_rtt: Duration::from_millis(400),
         },
     )
 }

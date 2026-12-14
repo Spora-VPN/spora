@@ -21,6 +21,8 @@ etherparse = "0.16.0"
 rand = "0.8"
 libc = "0.2"
 quinn = { workspace = true }
+# The congestion controller (transport/cc.rs) names `RttEstimator`, which quinn does not re-export.
+quinn-proto = { version = "0.11", default-features = false }
 rustls = { workspace = true }
 rcgen = "0.13"
 ring = "0.17"

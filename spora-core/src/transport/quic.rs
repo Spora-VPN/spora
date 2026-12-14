@@ -6,12 +6,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{Sink, Stream};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use quinn::Connection;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::egress::Egress;
 use super::frag::{fragment_ipv4, fragment_ipv6};
 
 /// SHA-256 fingerprint of a DER-encoded certificate.
@@ -123,6 +124,10 @@ pub struct QuicPeerTransport {
     /// an id. 32 bits for the IPv6 Fragment header; IPv4 uses the low 16.
     ip_id_ctr: AtomicU32,
     _reader: JoinHandle<()>,
+    /// Where outgoing datagrams wait for quinn, under CoDel (see
+    /// [`super::egress`]), and the task that hands them over.
+    egress: Arc<Egress>,
+    drain: JoinHandle<()>,
 }
 
 impl QuicPeerTransport {
@@ -200,14 +205,18 @@ impl QuicPeerTransport {
                 }
             }
         });
+        let egress = Egress::new();
+        let drain = tokio::spawn(egress.clone().drain(conn.clone()));
         // Periodic path-stats diagnostic (debug-level): rtt climbing and
         // lost_pkts accruing under a sustained transfer is the bufferbloat /
-        // congestion-collapse signature. Per-2s deltas for datagrams/loss;
-        // stops when the connection closes. Enable with
-        // `RUST_LOG=spora_core::stats=debug`. The diagnostic log file never
-        // keeps this target: the connection record's samples carry the same
-        // figures every 30s.
+        // congestion-collapse signature, and the egress queue shows what
+        // waits for the congestion window and what CoDel dropped. Per-2s
+        // deltas for datagrams/loss; stops when the connection closes.
+        // Enable with `RUST_LOG=spora_core::stats=debug`. The diagnostic log
+        // file never keeps this target: the connection record's samples carry
+        // the same path figures every 30s.
         let stats_conn = conn.clone();
+        let stats_egress = egress.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             let (mut last_tx, mut last_rx, mut last_lost) = (0u64, 0u64, 0u64);
@@ -217,6 +226,7 @@ impl QuicPeerTransport {
                     break;
                 }
                 let s = stats_conn.stats();
+                let q = stats_egress.stats();
                 let (txd, rxd, lost) = (
                     s.frame_tx.datagram,
                     s.frame_rx.datagram,
@@ -225,7 +235,8 @@ impl QuicPeerTransport {
                 debug!(
                     target: crate::STATS_LOG_TARGET,
                     "QUIC path stats: rtt={:?} cwnd={} mtu={} mds={:?} | \
-                     datagrams tx={} (+{}) rx={} (+{}) | lost_pkts={} (+{}) black_holes={}",
+                     datagrams tx={} (+{}) rx={} (+{}) | lost_pkts={} (+{}) black_holes={} | \
+                     egress queued={} codel_drops={} overflow_drops={}",
                     s.path.rtt,
                     s.path.cwnd,
                     s.path.current_mtu,
@@ -237,6 +248,9 @@ impl QuicPeerTransport {
                     lost,
                     lost.saturating_sub(last_lost),
                     s.path.black_holes_detected,
+                    q.queued_bytes,
+                    q.codel_drops,
+                    q.overflow_drops,
                 );
                 last_tx = txd;
                 last_rx = rxd;
@@ -249,7 +263,28 @@ impl QuicPeerTransport {
             conn,
             ip_id_ctr: AtomicU32::new(0),
             _reader: reader,
+            egress,
+            drain,
         }
+    }
+}
+
+impl QuicPeerTransport {
+    /// Queue one datagram for the connection. The queue takes everything
+    /// (CoDel decides what goes); only a connection that is gone refuses,
+    /// and its end is said the way the reader says it, because this error
+    /// can reach the session's end first (a send racing the reader to the
+    /// close) and the end is classified from it.
+    fn send_one(&self, pkt: Vec<u8>) -> io::Result<()> {
+        self.egress.push(pkt.into()).map_err(|ended| {
+            if let super::egress::Ended::Lost(ce) = &ended {
+                log::log!(
+                    close_severity(ce),
+                    "P2P QUIC send_datagram: connection lost: {ce}"
+                );
+            }
+            ended.into_io()
+        })
     }
 }
 
@@ -291,7 +326,7 @@ impl Sink<Vec<u8>> for QuicPeerTransport {
                 match frags {
                     Some(frags) => {
                         for frag in frags {
-                            send_datagram_logged(&self.conn, frag)?;
+                            self.send_one(frag)?;
                         }
                         Ok(())
                     }
@@ -307,7 +342,7 @@ impl Sink<Vec<u8>> for QuicPeerTransport {
                     }
                 }
             }
-            _ => send_datagram_logged(&self.conn, item),
+            _ => self.send_one(item),
         }
     }
 
@@ -327,8 +362,8 @@ impl Drop for QuicPeerTransport {
         // direct-upgrade swap (the old relay-via halves are dropped by the
         // transport router), share-side session replacement, or client
         // reconnect. Without this the connection lingers forever: keep-alive
-        // (10s) holds it under the 30s idle timeout, and the detached reader and
-        // stats tasks each keep a `Connection` clone, so quinn's
+        // (10s) holds it under the 30s idle timeout, and the detached reader,
+        // egress and stats tasks each keep a `Connection` clone, so quinn's
         // drop-last-handle auto-close never fires. The orphan then PINGs through
         // the relay for the rest of the process, refreshing its flow entry,
         // waking the mobile radio, and contradicting the documented "old
@@ -340,57 +375,16 @@ impl Drop for QuicPeerTransport {
         // was dropped (`close_dead`), and quinn keeps that first close.
         self.conn.close(0u32.into(), b"transport dropped");
         self._reader.abort();
+        self.drain.abort();
     }
 }
 
-/// Send one datagram, logging the failure modes. A `TooLarge` here is benign
-/// (treated as a drop) — the caller is responsible for keeping datagrams
-/// within `max_datagram_size`.
-fn send_datagram_logged(conn: &Connection, pkt: Vec<u8>) -> io::Result<()> {
-    let pkt_len = pkt.len();
-    match conn.send_datagram(pkt.into()) {
-        Ok(()) => Ok(()),
-        Err(quinn::SendDatagramError::TooLarge) => {
-            warn!(
-                "P2P QUIC datagram too large: pkt={} bytes, max_datagram_size={:?}",
-                pkt_len,
-                conn.max_datagram_size(),
-            );
-            Ok(())
-        }
-        // The connection is gone: say why the way the reader does, because
-        // this error can reach the session's end first (a send racing the
-        // reader to the close) and the end is classified from it.
-        Err(quinn::SendDatagramError::ConnectionLost(ce)) => {
-            log::log!(
-                close_severity(&ce),
-                "P2P QUIC send_datagram: connection lost: {ce}"
-            );
-            Err(io::Error::from(
-                crate::record::Fault::from_quinn_session(&ce).context("QUIC send_datagram error"),
-            ))
-        }
-        Err(e) => {
-            let stats = conn.stats();
-            error!(
-                "P2P QUIC send_datagram failed: {}. \
-                 Stats: mtu={}, mds={:?}, lost_pkts={}, pmtud_sent={}, pmtud_lost={}",
-                e,
-                stats.path.current_mtu,
-                conn.max_datagram_size(),
-                stats.path.lost_packets,
-                stats.path.sent_plpmtud_probes,
-                stats.path.lost_plpmtud_probes,
-            );
-            Err(io::Error::other(format!("QUIC send_datagram error: {}", e)))
-        }
-    }
-}
-
-/// QUIC datagram send-buffer size — roughly one bandwidth-delay product, so the
-/// BBR-paced FIFO doesn't become a multi-second standing queue (see the note in
-/// [`build_transport_config`]).
-const DATAGRAM_SEND_BUFFER: usize = 512 * 1024;
+/// quinn's datagram send buffer: a few datagrams' worth. What waits for the
+/// congestion window waits in the egress queue in front of it, under CoDel
+/// ([`super::egress`]), which cannot see or drop what sits in here: at
+/// 3 Mbit/s these 16 KiB are 44 ms. Its 512 KiB before were 1.4 s there,
+/// dropped from by runs when full.
+pub(crate) const DATAGRAM_SEND_BUFFER: usize = 16 * 1024;
 
 /// Build the shared QUIC transport config. `idle_timeout` comes from
 /// [`crate::Timings::quic_idle_timeout`] (default 30s).
@@ -408,15 +402,6 @@ pub fn build_transport_config(idle_timeout: Duration) -> quinn::TransportConfig 
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
     transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
-    // Size the datagram *send* buffer to about one bandwidth-delay product. The
-    // 8 MiB it used to be was sized for NoopCc (infinite window — the buffer just
-    // absorbed an immediately-sent burst). Under BBR the buffer is paced-drained
-    // at the bottleneck rate, so a large drop-oldest FIFO becomes a *standing*
-    // queue: multi-second bufferbloat for any interactive traffic sharing the
-    // tunnel, and (on overflow) drop-oldest discards the oldest in-flight inner-
-    // TCP segments — head-loss bursts that force the carried TCP into RTO. One
-    // BDP (~50 Mbit/s x ~80 ms here) is enough to keep BBR fed without standing
-    // delay. The receive buffer above is not the bufferbloat source, so it stays.
     transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     transport.initial_mtu(1200);
     transport.min_mtu(1200);
@@ -425,16 +410,18 @@ pub fn build_transport_config(idle_timeout: Duration) -> quinn::TransportConfig 
     // MTU black hole (0s churned the MTU under load).
     mtud.black_hole_cooldown(std::time::Duration::from_secs(30));
     transport.mtu_discovery_config(Some(mtud));
-    // BBR — it paces datagrams to the estimated bottleneck bandwidth. We carry
-    // IP packets as QUIC datagrams; the previous NoopCc paced nothing (infinite
+    // Congestion control at the tunnel layer: a window of twice the measured
+    // bandwidth-delay product ([`super::cc`]), paced by quinn. We carry IP
+    // packets as QUIC datagrams; NoopCc, long ago, paced nothing (infinite
     // window), so the share-side smoltcp download sender — which, unlike a
     // kernel TCP, does not pace — burst the path into ~10% self-inflicted loss
-    // and congestion collapse (download decayed to a fraction of upload). BBR's
-    // pacing gives the inner TCP a clean, low-loss pipe; doing congestion
-    // control at the tunnel layer (rather than leaning on the inner TCP's,
-    // which over a lossless-until-overflow datagram channel gets no clean
-    // signal) is the correct shape for a TCP-carrying tunnel.
-    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // and congestion collapse (download decayed to a fraction of upload).
+    // quinn's BBR, after it, paced but overestimated the bandwidth and grew
+    // its window without bound (10 MB on a 3 Mbit/s uplink), so the queue
+    // stood at the bottleneck: a second's round trip, where no queue of ours
+    // could manage it. This one keeps about one BDP there, and the rest waits
+    // in the egress queue under CoDel.
+    transport.congestion_controller_factory(Arc::new(super::cc::RateWindowConfig::default()));
     transport
 }
 

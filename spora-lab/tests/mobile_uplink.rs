@@ -26,7 +26,13 @@
 //! which resets its downloads at the end, had the sharer pull 17 times what
 //! reached the client (the field: 12 MB for 3). The exit now paces such
 //! sockets to the client (`PacedSocket` in spora-core's server.rs): about
-//! twice what it delivers, the goodput unchanged.
+//! twice what it delivers, the goodput unchanged. That holds whatever the
+//! host's `net.core.rmem_max` (`rmem_max` in the RESULT lines): a fast
+//! flow's socket is held to the netstack's own two buffers. It was opened
+//! to 4 MiB at first, cut to what the limit allowed, and the destination
+//! filled it: one fast download pulled 1.24 times what it delivered here
+//! (208 KiB), but 1.4 and 2.0 on GitHub's runners, as in a VM with the
+//! limit at 1 MiB and at 8 MiB.
 //!
 //! And the round trip under load (the echo's median: its request crosses
 //! the uplink to the server, its answer the tunnel). It stood near a second
@@ -95,6 +101,11 @@ struct Gate {
     /// Share of the TCP payload that reached the client twice.
     max_wasted: f64,
     /// What crossed the sharer's downlink over what reached the client.
+    /// Each scenario's gate sits between what the paced exit pulls on every
+    /// host measured (this machine, GitHub's runners, a VM with `rmem_max`
+    /// from 208 KiB to 8 MiB: within 0.05 of each other, a few hundredths
+    /// on one host) and what an unpaced one does, and none is above 3, so
+    /// each catches an exit that pulls 3.5 times what it delivers.
     max_pulled_per_delivered: f64,
     /// The echo's median round trip under load.
     max_loaded_rtt: Duration,
@@ -132,6 +143,15 @@ fn link_bytes(ns: &Netns, dev: &str, dir: &str) -> Result<u64, String> {
 
 fn rx_bytes(ns: &Netns, dev: &str) -> Result<u64, String> {
     link_bytes(ns, dev, "rx")
+}
+
+/// The host's `net.core.rmem_max` (global: every namespace reads the
+/// host's): the most a socket's receive buffer can be set to, and the exit
+/// sets its paced sockets' (module docs).
+fn rmem_max(ns: &Netns) -> String {
+    ns.run("cat /proc/sys/net/core/rmem_max")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|_| "?".into())
 }
 
 /// What the sharer's own TCP sockets to `port` hold unacknowledged (the
@@ -259,7 +279,7 @@ fn run(name: &str, link: Link, flows: usize, window: Duration, gate: Gate) -> Re
         "RESULT {name} flows={flows} established={} goodput={:.2}Mbit/s \
          wasted={:.0}% pulled={:.1}MB delivered={:.1}MB pulled_per_delivered={:.2} \
          fairness={:.2} flow_min={:.2} flow_max={:.2} idle_rtt_p50={}ms loaded_rtt_p50={}ms p95={}ms max={}ms echo_lost={lost}/{} \
-         per_sec_mbit=[{}]",
+         rmem_max={} per_sec_mbit=[{}]",
         r.established,
         goodput,
         100.0 * wasted,
@@ -274,6 +294,7 @@ fn run(name: &str, link: Link, flows: usize, window: Duration, gate: Gate) -> Re
         r.echo_p(95.0).as_millis(),
         r.echo_rtts.last().copied().unwrap_or_default().as_millis(),
         r.echo_sent,
+        rmem_max(a_far),
         per_sec.join(" "),
     );
     lab.stop();
@@ -321,7 +342,8 @@ fn measure(
 /// The field case: deep-buffered 3 Mbit/s uplink, 8 flows. 2.5 Mbit/s with
 /// 1% duplicates, the round trip under load 0.38–0.43 s; under quinn's BBR
 /// 2.1–2.4 with 2–11% and 0.94–1.51 s; 0.4–0.8 with 70–85% before smoltcp
-/// 0.14. The sharer pulls 1.5 times what it delivers; 6.2 unpaced.
+/// 0.14. The sharer pulls 1.45–1.55 times what it delivers; 6.2–8.3
+/// unpaced.
 fn uplink_deep() -> Result<(), String> {
     run(
         "uplink_deep",
@@ -344,7 +366,10 @@ fn uplink_deep() -> Result<(), String> {
 /// One flow on the deep uplink: 2.26–2.38 Mbit/s with up to 3% sent twice,
 /// the round trip under load 0.32–0.34 s; under quinn's BBR 2.6 with none,
 /// and 0.61–0.90 s (the module docs say why); 1.25–2.05 with 20–46% before
-/// smoltcp 0.14. Pulled per delivered 1.23; 1.64 unpaced.
+/// smoltcp 0.14. Pulled per delivered 1.24–1.29 on every host; 1.74
+/// unpaced (1.64 under quinn's BBR), and 1.4 to 2.0 with the exit's fast
+/// sockets opened to 4 MiB (module docs). The gate splits the two: 0.16
+/// above the worst paced run, 0.29 below unpaced.
 fn uplink_deep_one_flow() -> Result<(), String> {
     run(
         "uplink_deep_one_flow",
@@ -358,17 +383,17 @@ fn uplink_deep_one_flow() -> Result<(), String> {
         Gate {
             min_goodput: 2.1,
             max_wasted: 0.1,
-            max_pulled_per_delivered: 1.4,
+            max_pulled_per_delivered: 1.45,
             max_loaded_rtt: Duration::from_millis(500),
         },
     )
 }
 
 /// A speed test's download phase as a phone's test app runs it: 16
-/// downloads for 15 s, then every one reset. The sharer pulls 2.2 times
-/// what it delivers, 17 unpaced, and the goodput is a little higher paced
-/// (2.3 Mbit/s, 1.9 unpaced). The round trip under load 0.41–0.45 s; under
-/// quinn's BBR 0.76–1.1 s.
+/// downloads for 15 s, then every one reset. The sharer pulls 2.1–2.3
+/// times what it delivers, 17 or more unpaced, and the goodput is a little
+/// higher paced (2.3 Mbit/s, 1.9 unpaced). The round trip under load
+/// 0.41–0.45 s; under quinn's BBR 0.76–1.1 s.
 fn speed_test() -> Result<(), String> {
     run(
         "speed_test",
@@ -382,7 +407,7 @@ fn speed_test() -> Result<(), String> {
         Gate {
             min_goodput: 1.4,
             max_wasted: 0.3,
-            max_pulled_per_delivered: 4.0,
+            max_pulled_per_delivered: 3.0,
             max_loaded_rtt: Duration::from_millis(650),
         },
     )
@@ -471,8 +496,10 @@ fn speed_test_upload() -> Result<(), String> {
 /// side downloads), so the bottleneck is the mobile downlink: 21–26 Mbit/s
 /// with up to 4% sent twice; about 17 with a third before smoltcp 0.14.
 /// Pacing leaves a fast client alone: the same goodput, pulled per
-/// delivered 1.16 (1.59 unpaced). The round trip under load 0.2 s; 0.79
-/// under quinn's BBR, with the same goodput (26 Mbit/s).
+/// delivered 1.16–1.23 on every host (1.63–1.65 unpaced, 1.59 under quinn's
+/// BBR; 1.3 to 1.8 with fast sockets opened to 4 MiB), so the gate is 0.17
+/// above the worst paced run and 0.19 below unpaced. The round trip under
+/// load 0.2 s; 0.79 under quinn's BBR, with the same goodput (26 Mbit/s).
 fn reverse_cable_sharer() -> Result<(), String> {
     run(
         "reverse_cable_sharer",
@@ -486,7 +513,7 @@ fn reverse_cable_sharer() -> Result<(), String> {
         Gate {
             min_goodput: 15.0,
             max_wasted: 0.15,
-            max_pulled_per_delivered: 1.35,
+            max_pulled_per_delivered: 1.4,
             max_loaded_rtt: Duration::from_millis(400),
         },
     )

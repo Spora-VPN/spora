@@ -962,12 +962,12 @@ impl SendAllowance {
         self.0.lock().send_paced = true;
     }
 
-    /// The bytes a paced connection may hold now; `None` while it is not
-    /// paced, or while its client takes everything its buffers can carry.
+    /// The bytes a paced connection may hold now, `None` while it is not
+    /// paced. A client that takes everything the buffers can carry has the
+    /// whole of them.
     pub fn limit(&self) -> Option<usize> {
         let control = self.0.lock();
-        (control.send_paced && control.send_allowance < control.send_pacer.max)
-            .then_some(control.send_allowance)
+        control.send_paced.then_some(control.send_allowance)
     }
 }
 

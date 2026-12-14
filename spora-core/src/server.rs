@@ -364,12 +364,20 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountedIo<T> {
 /// On such a socket both are held to the client's pace: the netstack
 /// connection is paced ([`netstack_smoltcp::SendAllowance`]: about two
 /// seconds of what the client acknowledges), and the socket's receive
-/// buffer is set to that allowance and follows it, up to [`RCVBUF_OPEN`]
-/// while the client takes everything (the kernel cuts that to what the
-/// host allows). The window the destination sees still covers the
-/// allowance, so a destination whose round trip is shorter loses nothing
-/// (lab, same defaults: 10 MB for 4.3, the same goodput, a 26 Mbit/s
-/// download unchanged).
+/// buffer is set to that allowance and follows it, up to the netstack's
+/// own two buffers (640 KiB) for a client that takes everything they
+/// carry. The window the destination sees still covers the allowance (the
+/// kernel doubles what is asked for), so a destination whose round trip is
+/// shorter loses nothing (lab, same defaults: 10 MB for 4.3, the same
+/// goodput, a 26 Mbit/s download unchanged).
+///
+/// Such a client's socket was opened to 4 MiB at first, and the host's
+/// `net.core.rmem_max` decided what that was: 416 KiB on a stock Linux,
+/// where the lab measured it, but 8 MiB where the limit allows it, and the
+/// destination filled it. Every fast flow then read megabytes ahead of the
+/// client, all of it thrown away by a reset: in the lab with the limit at
+/// 8 MiB, one 2.3 Mbit/s download pulled 2.0 times what it delivered (1.24
+/// at the stock limit), and eight sharing 26 Mbit/s 1.78 (1.16).
 ///
 /// A socket that starts smaller (desktop Linux 128 KiB, macOS, Windows) is
 /// left alone, unpaced: its kernel only grows the buffer as the copy reads,
@@ -389,20 +397,16 @@ struct PacedSocket {
 /// A receive buffer the kernel opens a socket with at least this large is
 /// paced (see [`PacedSocket`]).
 const RCVBUF_LARGE_START: usize = 1 << 20;
-/// Asked for while a paced connection's client takes everything.
-const RCVBUF_OPEN: usize = 4 << 20;
 /// How often a paced socket's receive buffer is compared with the allowance.
 const RCVBUF_CHECK: Duration = Duration::from_millis(100);
 
-/// The receive buffer to ask for, if any: the netstack's `limit` while it
-/// holds the connection to the client's pace, [`RCVBUF_OPEN`] once the
-/// client takes everything, and nothing when that is within a quarter of
-/// what was `asked` last (the allowance moves every 100 ms).
-fn rcvbuf_to_ask(limit: Option<usize>, asked: Option<usize>) -> Option<usize> {
-    let want = limit.unwrap_or(RCVBUF_OPEN);
+/// The receive buffer to ask for, if any: the netstack's `limit`, unless
+/// that is within a quarter of what was `asked` last (the allowance moves
+/// every 100 ms).
+fn rcvbuf_to_ask(limit: usize, asked: Option<usize>) -> Option<usize> {
     match asked {
-        Some(asked) if want.abs_diff(asked) <= asked / 4 => None,
-        _ => Some(want),
+        Some(asked) if limit.abs_diff(asked) <= asked / 4 => None,
+        _ => Some(limit),
     }
 }
 
@@ -439,7 +443,10 @@ impl PacedSocket {
             return;
         }
         self.next_check = now + RCVBUF_CHECK;
-        let Some(size) = rcvbuf_to_ask(allowance.limit(), self.asked) else {
+        let Some(size) = allowance
+            .limit()
+            .and_then(|limit| rcvbuf_to_ask(limit, self.asked))
+        else {
             return;
         };
         match socket2::SockRef::from(&self.stream).set_recv_buffer_size(size) {
@@ -1373,30 +1380,19 @@ mod tests {
         cancel.cancel();
     }
 
-    /// A paced exit socket's receive buffer: the netstack's limit while it
-    /// holds the connection to the client's pace, open once the client takes
-    /// everything, and left alone for changes within a quarter.
+    /// A paced exit socket's receive buffer follows the netstack's limit,
+    /// and is left alone for changes within a quarter.
     #[test]
     fn paced_receive_buffer_follows_the_allowance() {
         // First look: the start allowance, whatever the kernel opened with.
-        assert_eq!(rcvbuf_to_ask(Some(64 << 10), None), Some(64 << 10));
-        assert_eq!(rcvbuf_to_ask(Some(70 << 10), Some(64 << 10)), None);
-        assert_eq!(
-            rcvbuf_to_ask(Some(200 << 10), Some(64 << 10)),
-            Some(200 << 10)
-        );
-        assert_eq!(
-            rcvbuf_to_ask(Some(40 << 10), Some(64 << 10)),
-            Some(40 << 10)
-        );
-        // The client takes everything: open, once.
-        assert_eq!(rcvbuf_to_ask(None, Some(200 << 10)), Some(RCVBUF_OPEN));
-        assert_eq!(rcvbuf_to_ask(None, Some(RCVBUF_OPEN)), None);
-        // And back to its pace when it slows down.
-        assert_eq!(
-            rcvbuf_to_ask(Some(300 << 10), Some(RCVBUF_OPEN)),
-            Some(300 << 10)
-        );
+        assert_eq!(rcvbuf_to_ask(64 << 10, None), Some(64 << 10));
+        assert_eq!(rcvbuf_to_ask(70 << 10, Some(64 << 10)), None);
+        assert_eq!(rcvbuf_to_ask(200 << 10, Some(64 << 10)), Some(200 << 10));
+        assert_eq!(rcvbuf_to_ask(40 << 10, Some(64 << 10)), Some(40 << 10));
+        // A client that takes everything has the netstack's two buffers,
+        // and no more.
+        assert_eq!(rcvbuf_to_ask(640 << 10, Some(400 << 10)), Some(640 << 10));
+        assert_eq!(rcvbuf_to_ask(640 << 10, Some(640 << 10)), None);
     }
 
     /// The netstack itself answers the client's keepalive: smoltcp's

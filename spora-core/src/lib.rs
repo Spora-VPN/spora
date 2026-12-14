@@ -4061,7 +4061,9 @@ async fn punch_and_verify(
             tokio::select! {
                 _ = interval.tick() => {
                     for t in &targets {
-                        let _ = socket.send_to(punch_pkt, *t).await;
+                        let _ = socket
+                            .send_to(punch_pkt, relay_client::addr_for_socket(&socket, *t))
+                            .await;
                     }
                     for l in &learned {
                         let _ = socket.send_to(verify_pkt, *l).await;

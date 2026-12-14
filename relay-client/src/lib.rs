@@ -29,6 +29,29 @@ pub struct RegisterTarget {
     pub credential: Credential,
 }
 
+/// `addr` as a socket bound to an IPv6 address takes it: an IPv4 address in
+/// its IPv4-mapped form. A dual-stack socket (`[::]`, IPV6_V6ONLY off) reaches
+/// IPv4 peers through it, and the mapped form is the one every system takes
+/// there: Linux and macOS also take the plain IPv4 address on such a socket,
+/// iOS refuses it (`sendto`: EPERM), so a share on an iPhone never registered
+/// with a relay's IPv4 address. Unchanged for an IPv4 socket, for an IPv6
+/// address, and when the socket's address cannot be read.
+pub fn addr_for_socket(socket: &tokio::net::UdpSocket, addr: SocketAddr) -> SocketAddr {
+    match socket.local_addr() {
+        Ok(local) => addr_for_family(local.is_ipv6(), addr),
+        Err(_) => addr,
+    }
+}
+
+fn addr_for_family(socket_is_v6: bool, addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) if socket_is_v6 => {
+            SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
+        }
+        other => other,
+    }
+}
+
 /// Run a sharer-side registration loop on `socket` (the share's QUIC listener
 /// or its nz socket, as `kind` says), sending a freshly *signed* REGISTER to
 /// EVERY target every `interval` (a new timestamp +
@@ -99,7 +122,9 @@ pub async fn register_loop(
                 .lock()
                 .expect("register signer")
                 .register_packet(kind, &token);
-            let sent = socket.send_to(&pkt, target.addr).await;
+            let sent = socket
+                .send_to(&pkt, addr_for_socket(&socket, target.addr))
+                .await;
             note_send(target.addr, sent.err());
         }
     }
@@ -146,6 +171,43 @@ fn note_send(addr: SocketAddr, error: Option<std::io::Error>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ipv4_address_is_mapped_for_an_ipv6_socket_only() {
+        let v4: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.7]:443".parse().unwrap();
+        assert_eq!(addr_for_family(true, v4), mapped);
+        assert_eq!(addr_for_family(false, v4), v4);
+        assert_eq!(addr_for_family(true, v6), v6);
+        assert_eq!(addr_for_family(true, mapped), mapped);
+    }
+
+    /// The mapped form reaches an IPv4 listener from a dual-stack socket.
+    #[tokio::test]
+    async fn a_dual_stack_socket_reaches_ipv4_by_the_mapped_address() {
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let s = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+        s.set_only_v6(false).unwrap();
+        s.set_nonblocking(true).unwrap();
+        s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)).into())
+            .unwrap();
+        let sock = tokio::net::UdpSocket::from_std(s.into()).unwrap();
+        let addr = addr_for_socket(&sock, to);
+        assert!(addr.is_ipv6());
+        sock.send_to(b"x", addr).await.unwrap();
+        let mut buf = [0u8; 4];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            listener.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..n], b"x");
+    }
+
     use crate::protocol::{Classified, RegisterKind, classify, ctrl, verify_register};
     use std::time::Duration;
 

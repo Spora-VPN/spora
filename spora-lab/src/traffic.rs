@@ -102,16 +102,18 @@ impl BulkStats {
 /// under load).
 #[derive(Debug, Clone)]
 pub struct ParallelStats {
-    /// Payload bytes received over all flows within the window.
+    /// Payload bytes received over all flows within the window; uploading,
+    /// the bytes the share side acknowledged.
     pub bytes: usize,
     /// The measuring window (from the first SYN to the deadline).
     pub elapsed: std::time::Duration,
     /// Flows that completed the handshake.
     pub established: usize,
-    /// Payload bytes received in each whole second of the window.
+    /// Payload bytes received (uploading: acknowledged) in each whole second
+    /// of the window.
     pub per_sec: Vec<usize>,
-    /// Payload bytes each flow received within the window, in the order the
-    /// flows were opened.
+    /// Payload bytes each flow received (uploading: had acknowledged) within
+    /// the window, in the order the flows were opened.
     pub per_flow: Vec<usize>,
     /// TCP payload bytes that arrived from the server, duplicates included:
     /// `1 - bytes / arrived` is the share of the link the senders wasted on
@@ -196,9 +198,12 @@ pub enum TrafficCmd {
     /// client stack for `duration` (a speed test's shape: each flow asks
     /// for far more than the window can carry and is reset at the
     /// deadline), with a UDP echo to `echo` every 200 ms while they run.
+    /// With `upload`, the flows go to the wan SINK service instead and send
+    /// as fast as they are taken, reset at the deadline the same way.
     TcpDownloadParallel {
         server: std::net::SocketAddr,
         flows: usize,
+        upload: bool,
         duration: Duration,
         opts: TcpOpts,
         echo: Option<std::net::SocketAddr>,
@@ -383,6 +388,7 @@ impl TrafficPump {
             TrafficCmd::TcpDownloadParallel {
                 server,
                 flows,
+                upload,
                 duration,
                 opts,
                 echo,
@@ -391,7 +397,7 @@ impl TrafficPump {
                 let result = if self.dead {
                     Err("transport is closed".to_string())
                 } else {
-                    self.tcp_download_parallel(server, flows, duration, &opts, echo)
+                    self.tcp_download_parallel(server, flows, upload, duration, &opts, echo)
                         .await
                 };
                 let _ = respond.send(result);
@@ -1005,6 +1011,7 @@ impl TrafficPump {
         &mut self,
         server: SocketAddr,
         flows: usize,
+        upload: bool,
         duration: Duration,
         opts: &TcpOpts,
         echo: Option<SocketAddr>,
@@ -1048,6 +1055,10 @@ impl TrafficPump {
         let mut next_echo = tokio::time::Instant::now() + ECHO_EVERY;
 
         let mut requested = vec![false; flows];
+        // Uploading: bytes handed to each socket, and how many of them the
+        // share side had acknowledged when last looked at.
+        let mut sent = vec![0usize; flows];
+        let mut acked = vec![0usize; flows];
         let mut scratch = vec![0u8; 64 * 1024];
         let mut received = 0usize;
         let mut arrived = 0usize;
@@ -1070,6 +1081,28 @@ impl TrafficPump {
             }
             for (i, &h) in handles.iter().enumerate() {
                 let sock = sockets.get_mut::<tcp::Socket>(h);
+                if upload {
+                    while sock.can_send() {
+                        requested[i] = true;
+                        let n = sock
+                            .send_slice(&scratch)
+                            .map_err(|e| format!("parallel upload: send: {e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        sent[i] += n;
+                    }
+                    let now_acked = sent[i] - sock.send_queue();
+                    if now_acked > acked[i] {
+                        let n = now_acked - acked[i];
+                        acked[i] = now_acked;
+                        received += n;
+                        per_flow[i] += n;
+                        let sec = (start.elapsed().as_secs() as usize).min(secs - 1);
+                        per_sec[sec] += n;
+                    }
+                    continue;
+                }
                 if !requested[i] && sock.can_send() {
                     sock.send_slice(&ASK.to_be_bytes())
                         .map_err(|e| format!("parallel download: request: {e}"))?;

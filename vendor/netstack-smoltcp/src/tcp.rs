@@ -82,6 +82,105 @@ const MAX_TCP_SOCKETS: usize = 256;
 const HALF_OPEN_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(30);
 const ESTABLISHED_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(7200);
 
+// A paced connection (`SendAllowance::pace`) holds toward the client — our
+// send ring and smoltcp's send buffer together — about this long at the rate
+// the client has been acknowledging it (`SendPacer`). Everything the writer
+// hands us was read from the server, so whatever sits here when the client
+// resets the flow (a speed test, a skipped video, a closed tab) crossed the
+// share host's downlink for nothing; on a slow tunnel full buffers were
+// tens of seconds of it per flow. Not lower: smoltcp's unacknowledged bytes
+// count too, so the allowance must stay above the round trip the client
+// sees, queues included (a mobile uplink's reaches a second), with room
+// left for the ring to cover the server's own hiccups.
+const SEND_BACKLOG_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+// The least a flow may hold, whatever its rate.
+const SEND_BACKLOG_FLOOR: usize = 32 * 1024;
+// What a flow may hold before the client has acknowledged any of it: a
+// fast client lifts it within one round trip and 100 ms, and a slow one
+// never had a flow take its whole buffers up front.
+const SEND_BACKLOG_START: usize = 64 * 1024;
+// A flow's rate is what the client acknowledged over the last
+// SEND_RATE_SPAN, looked at every SEND_RATE_INTERVAL: over a second the
+// bursts in which flows sharing a bottleneck are acknowledged average out
+// to each one's share (a 100 ms look sees nearly the whole link's rate).
+const SEND_RATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+const SEND_RATE_SPAN: std::time::Duration = std::time::Duration::from_secs(1);
+// The allowance follows the best of the last this many rates (5 s): a
+// pause in the acknowledgements (a lost segment's recovery) does not take
+// a flow's allowance with it.
+const SEND_RATE_SAMPLES: usize = 50;
+
+/// How much a flow may hold toward the client: `SEND_BACKLOG_TIME` at the
+/// best rate the client acknowledged it at lately, never under
+/// `SEND_BACKLOG_FLOOR` nor over the flow's buffers; `SEND_BACKLOG_START`
+/// until the client has acknowledged something (a look without an
+/// acknowledgement says nothing of the client's rate: its round trip may
+/// just be longer). A rate taken while the writer was never held back
+/// measured the writer, not the client (an idle keep-alive connection, a
+/// trickle): it only counts when it is the best yet, so the next burst on a
+/// connection that was idle starts from the rate the client last took, not
+/// from the floor.
+struct SendPacer {
+    /// Bytes handed to smoltcp so far; less smoltcp's send queue, the bytes
+    /// the client acknowledged.
+    pushed: u64,
+    /// (when, bytes acknowledged by then), one per look, back to the newest
+    /// that was at least SEND_RATE_SPAN old at the last look.
+    marks: std::collections::VecDeque<(std::time::Instant, u64)>,
+    /// Rates that counted, bytes per second, newest last.
+    rates: std::collections::VecDeque<u64>,
+    /// Ring and smoltcp send buffer together.
+    max: usize,
+}
+
+impl SendPacer {
+    fn new(max: usize) -> Self {
+        Self {
+            pushed: 0,
+            marks: std::collections::VecDeque::new(),
+            rates: std::collections::VecDeque::with_capacity(SEND_RATE_SAMPLES),
+            max,
+        }
+    }
+
+    /// The flow's allowance, given smoltcp's send queue (`send_queue()`:
+    /// sent and unacknowledged, and not yet sent) at `now`, and whether the
+    /// writer was held back since the last look.
+    fn allowance(&mut self, now: std::time::Instant, queued: usize, held_back: &mut bool) -> usize {
+        let acked = self.pushed.saturating_sub(queued as u64);
+        let due = self
+            .marks
+            .back()
+            .is_none_or(|&(at, _)| now.saturating_duration_since(at) >= SEND_RATE_INTERVAL);
+        if due {
+            while self.marks.len() >= 2
+                && now.saturating_duration_since(self.marks[1].0) >= SEND_RATE_SPAN
+            {
+                self.marks.pop_front();
+            }
+            if let Some(&(at, then)) = self.marks.front() {
+                let span = now.saturating_duration_since(at).as_secs_f64();
+                let rate = (acked.saturating_sub(then) as f64 / span) as u64;
+                let best = self.rates.iter().max().copied().unwrap_or(0);
+                if std::mem::take(held_back) && rate > 0 || rate > best {
+                    if self.rates.len() == SEND_RATE_SAMPLES {
+                        self.rates.pop_front();
+                    }
+                    self.rates.push_back(rate);
+                }
+            }
+            self.marks.push_back((now, acked));
+        }
+        match self.rates.iter().max() {
+            None => SEND_BACKLOG_START.min(self.max),
+            Some(&rate) => {
+                let by_rate = (rate as f64 * SEND_BACKLOG_TIME.as_secs_f64()) as usize;
+                by_rate.clamp(SEND_BACKLOG_FLOOR.min(self.max), self.max)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum TcpSocketState {
     Normal,
@@ -95,6 +194,17 @@ struct TcpSocketControl {
     /// On-demand growth ceiling for `send_buffer` (the socket's send-buffer
     /// size; see `grow_ring`).
     max_send_ring: usize,
+    /// Whether the host asked for pacing (`SendAllowance::pace`): only then
+    /// does poll_write keep to `send_allowance`.
+    send_paced: bool,
+    /// What the flow may hold, `send_buffer` and smoltcp's send queue
+    /// together (`SendPacer`). Set by the socket task.
+    send_allowance: usize,
+    /// smoltcp's send queue as the socket task last saw it.
+    send_queued: usize,
+    send_pacer: SendPacer,
+    /// poll_write turned the writer away since the pacer's last sample.
+    send_held_back: bool,
     send_waker: Option<Waker>,
     recv_buffer: RingBuffer<'static, u8>,
     /// On-demand growth ceiling for `recv_buffer`.
@@ -102,6 +212,10 @@ struct TcpSocketControl {
     recv_waker: Option<Waker>,
     recv_state: TcpSocketState,
     send_state: TcpSocketState,
+    /// The connection closed while our send half was still open: the client
+    /// reset it, or it timed out. Reads and writes then fail with
+    /// `ConnectionReset`, and what the buffers held is dropped.
+    reset: bool,
 }
 
 /// Grow `ring` in place (x4, capped at `max`), preserving its queued bytes.
@@ -385,12 +499,18 @@ impl TcpListenerRunner {
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
                     send_buffer: RingBuffer::new(vec![0u8; initial_ring]),
                     max_send_ring: per_buf,
+                    send_paced: false,
+                    send_allowance: SEND_BACKLOG_START.min(2 * per_buf),
+                    send_queued: 0,
+                    send_pacer: SendPacer::new(2 * per_buf),
+                    send_held_back: false,
                     send_waker: None,
                     recv_buffer: RingBuffer::new(vec![0u8; initial_ring]),
                     max_recv_ring: per_buf,
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
                     send_state: TcpSocketState::Normal,
+                    reset: false,
                 }));
 
                 stream_tx
@@ -525,8 +645,20 @@ impl TcpListenerRunner {
                 // reports EOF once recv_buffer is empty and recv_state Closed).
                 // The Normal check also bounds this: if the reader dropped, its
                 // Drop set recv_state to Close, so we remove instead of leaking.
+                // Closed while our send half is still open: no orderly close
+                // gets there (the client's FIN leaves us in CLOSE-WAIT until
+                // we close too), so the client reset the connection or it
+                // timed out. Its data is not to be delivered after that.
+                if socket.state() == TcpState::Closed
+                    && matches!(control.send_state, TcpSocketState::Normal)
+                {
+                    control.reset = true;
+                }
                 if socket.state() == TcpState::Closed {
-                    if socket.can_recv() && matches!(control.recv_state, TcpSocketState::Normal) {
+                    if socket.can_recv()
+                        && !control.reset
+                        && matches!(control.recv_state, TcpSocketState::Normal)
+                    {
                         if let Some(waker) = control.recv_waker.take() {
                             waker.wake();
                         }
@@ -581,11 +713,14 @@ impl TcpListenerRunner {
                 while socket.can_send() && !control.send_buffer.is_empty() {
                     let result = socket.send(|buffer| {
                         let n = control.send_buffer.dequeue_slice(buffer);
-                        (n, ())
+                        (n, n)
                     });
 
                     match result {
-                        Ok(..) => wake_sender = true,
+                        Ok(n) => {
+                            control.send_pacer.pushed += n as u64;
+                            wake_sender = true;
+                        }
                         Err(err) => {
                             error!("socket send error: {:?}, {:?}", err, socket.state());
 
@@ -613,6 +748,24 @@ impl TcpListenerRunner {
                     socket.close();
                     control.send_state = TcpSocketState::Closing;
                     wake_sender = true;
+                }
+
+                // A paced flow: what it may hold now, from what the client
+                // has acknowledged; a writer held back by the allowance is
+                // woken once acknowledgements make room under it.
+                if control.send_paced {
+                    let queued = socket.send_queue();
+                    let control = &mut *control;
+                    let allowance = control.send_pacer.allowance(
+                        std::time::Instant::now(),
+                        queued,
+                        &mut control.send_held_back,
+                    );
+                    control.send_queued = queued;
+                    control.send_allowance = allowance;
+                    if control.send_buffer.len() + queued < allowance {
+                        wake_sender = true;
+                    }
                 }
 
                 if wake_sender && control.send_waker.is_some() {
@@ -781,6 +934,41 @@ impl TcpStream {
     pub fn remote_addr(&self) -> &SocketAddr {
         &self.dst_addr
     }
+
+    /// A handle on how much of this connection's data toward the client the
+    /// stack holds (see [`SendAllowance`]); it outlives the stream.
+    pub fn send_allowance(&self) -> SendAllowance {
+        SendAllowance(self.control.clone())
+    }
+}
+
+/// How much of a connection's data toward the client the stack holds.
+///
+/// Unpaced (the default), a connection takes whatever its buffers hold.
+/// Paced ([`pace`](Self::pace)), it takes no more than about two seconds of
+/// what the client has lately been acknowledging, so that a slow client
+/// does not have the stack read megabytes from the server that a reset
+/// then throws away. Whatever feeds the stream can size its own buffers to
+/// match ([`limit`](Self::limit)): an OS socket's receive buffer otherwise
+/// keeps taking the server's data while the stack waits on the client.
+#[derive(Clone)]
+pub struct SendAllowance(SharedControl);
+
+impl SendAllowance {
+    /// Hold the connection to its allowance from now on. Meant for before
+    /// the first write: a paced connection starts small until the client
+    /// has acknowledged something.
+    pub fn pace(&self) {
+        self.0.lock().send_paced = true;
+    }
+
+    /// The bytes a paced connection may hold now; `None` while it is not
+    /// paced, or while its client takes everything its buffers can carry.
+    pub fn limit(&self) -> Option<usize> {
+        let control = self.0.lock();
+        (control.send_paced && control.send_allowance < control.send_pacer.max)
+            .then_some(control.send_allowance)
+    }
 }
 
 impl AsyncRead for TcpStream {
@@ -790,6 +978,10 @@ impl AsyncRead for TcpStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let mut control = self.control.lock();
+
+        if control.reset {
+            return Err(std::io::ErrorKind::ConnectionReset.into()).into();
+        }
 
         // Read from buffer
         if control.recv_buffer.is_empty() {
@@ -830,28 +1022,40 @@ impl AsyncWrite for TcpStream {
     ) -> Poll<std::io::Result<usize>> {
         let mut control = self.control.lock();
 
+        if control.reset {
+            return Err(std::io::ErrorKind::ConnectionReset.into()).into();
+        }
         // If state == Close | Closing | Closed, the TCP stream WR half is closed.
         if !matches!(control.send_state, TcpSocketState::Normal) {
             return Err(std::io::ErrorKind::BrokenPipe.into()).into();
         }
 
-        // Write to buffer, growing the ring toward its ceiling before
-        // resorting to backpressure.
-
-        if control.send_buffer.is_full() {
-            let max = control.max_send_ring;
-            if !grow_ring(&mut control.send_buffer, max) {
-                if let Some(old_waker) = control.send_waker.replace(cx.waker().clone()) {
-                    if !old_waker.will_wake(cx.waker()) {
-                        old_waker.wake();
-                    }
+        // Take no more than the flow's allowance (`SendPacer`): ring and
+        // smoltcp's send queue together. Then write to the ring, growing it
+        // toward its ceiling before resorting to backpressure.
+        let held = control.send_buffer.len() + control.send_queued;
+        let room = if control.send_paced {
+            control.send_allowance.saturating_sub(held)
+        } else {
+            usize::MAX
+        };
+        let full = room == 0
+            || (control.send_buffer.is_full() && {
+                let max = control.max_send_ring;
+                !grow_ring(&mut control.send_buffer, max)
+            });
+        if full {
+            control.send_held_back = true;
+            if let Some(old_waker) = control.send_waker.replace(cx.waker().clone()) {
+                if !old_waker.will_wake(cx.waker()) {
+                    old_waker.wake();
                 }
-
-                return Poll::Pending;
             }
+
+            return Poll::Pending;
         }
 
-        let n = control.send_buffer.enqueue_slice(buf);
+        let n = control.send_buffer.enqueue_slice(&buf[..buf.len().min(room)]);
 
         if n > 0 {
             self.notify.notify_one();
@@ -914,6 +1118,66 @@ mod tests {
         assert_eq!(&rest[..n], &[5, 6, 7, 8, 9, 10, 11]);
 
         assert!(!super::grow_ring(&mut ring, 32), "at the ceiling");
+    }
+
+    // A flow holds SEND_BACKLOG_START until the client acknowledges
+    // something, then SEND_BACKLOG_TIME at the best rate the client
+    // acknowledged it at over a second, within [floor, buffers]. Idle looks
+    // change nothing; a flow held back while its client takes little falls
+    // to the floor once its faster rates have aged out.
+    #[test]
+    fn send_allowance_follows_the_acknowledged_rate() {
+        use super::{
+            SendPacer, SEND_BACKLOG_FLOOR, SEND_BACKLOG_START, SEND_BACKLOG_TIME,
+            SEND_RATE_INTERVAL, SEND_RATE_SAMPLES,
+        };
+        let per_time = |rate: u64| (rate as f64 * SEND_BACKLOG_TIME.as_secs_f64()) as usize;
+        let max = 640 * 1024;
+        let mut p = SendPacer::new(max);
+        let mut t = std::time::Instant::now();
+        assert_eq!(p.allowance(t, 0, &mut true), SEND_BACKLOG_START, "no look yet");
+        // Nothing acknowledged yet, writer held back: still the start.
+        p.pushed = 10_000;
+        t += SEND_RATE_INTERVAL;
+        assert_eq!(p.allowance(t, 10_000, &mut true), SEND_BACKLOG_START);
+        // 10 KB acknowledged per look for a second: 100 KB/s.
+        for _ in 0..10 {
+            p.pushed += 10_000;
+            t += SEND_RATE_INTERVAL;
+            p.allowance(t, 10_000, &mut true);
+        }
+        assert_eq!(p.allowance(t, 10_000, &mut false), per_time(100_000));
+        // One burst of 50 KB in 100 ms lifts the second's rate to 140 KB/s,
+        // not to the burst's 500 KB/s.
+        p.pushed += 50_000;
+        t += SEND_RATE_INTERVAL;
+        assert_eq!(p.allowance(t, 10_000, &mut true), per_time(140_000));
+        // Between looks nothing changes.
+        let busy = &mut true;
+        assert_eq!(p.allowance(t + SEND_RATE_INTERVAL / 2, 10_000, busy), per_time(140_000));
+        assert!(*busy, "the flag waits for the next look");
+        // Faster than the buffers can carry: held to the buffers.
+        for _ in 0..10 {
+            p.pushed += 1_000_000;
+            t += SEND_RATE_INTERVAL;
+            p.allowance(t, 0, busy);
+        }
+        assert_eq!(p.allowance(t, 0, busy), max);
+        assert!(!*busy, "a look takes the flag");
+        // Idle (never held back): the allowance stays where it was.
+        for _ in 0..2 * SEND_RATE_SAMPLES {
+            t += SEND_RATE_INTERVAL;
+            p.allowance(t, 0, &mut false);
+        }
+        assert_eq!(p.allowance(t, 0, &mut false), max);
+        // Held back while the client takes 1 KB per look (10 KB/s): down to
+        // the floor once every faster rate has aged out.
+        for _ in 0..SEND_RATE_SAMPLES + 10 {
+            p.pushed += 1_000;
+            t += SEND_RATE_INTERVAL;
+            p.allowance(t, 0, &mut true);
+        }
+        assert_eq!(p.allowance(t, 0, &mut false), SEND_BACKLOG_FLOOR);
     }
 
     // The admission tier flips from LARGE to SMALL exactly when one more
@@ -1006,5 +1270,110 @@ mod tests {
             created += 1;
         }
         assert_eq!(created, 1, "a retransmitted SYN must not create a second socket");
+    }
+
+    /// A client segment on an established connection (`seq`, `ack` as the
+    /// client's).
+    fn client_segment(
+        seq: u32,
+        ack: u32,
+        payload: &[u8],
+        flags: impl FnOnce(etherparse::PacketBuilderStep<etherparse::TcpHeader>)
+            -> etherparse::PacketBuilderStep<etherparse::TcpHeader>,
+    ) -> Vec<u8> {
+        let builder = etherparse::PacketBuilder::ipv4([10, 0, 0, 2], [10, 0, 0, 1], 64)
+            .tcp(20000, 30000, seq, 64240)
+            .ack(ack);
+        let builder = flags(builder);
+        let mut out = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut out, payload).unwrap();
+        out
+    }
+
+    /// Connects a client to the stack, sends `data` and ends with `fin`
+    /// (else a reset); returns the stack's stream once both have landed.
+    async fn send_then_close(data: &[u8], fin: bool) -> super::TcpStream {
+        let (mut stack, runner, _udp, tcp_listener) =
+            StackBuilder::default().enable_tcp(true).build().unwrap();
+        let mut tcp_listener = tcp_listener.unwrap();
+        tokio::spawn(runner.unwrap());
+
+        stack.send(syn_packet(20000, 30000)).await.unwrap();
+        let (stream, _, _) = tcp_listener.next().await.unwrap();
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), stack.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let parsed = etherparse::SlicedPacket::from_ip(&syn_ack).unwrap();
+        let Some(etherparse::TransportSlice::Tcp(tcp)) = parsed.transport else {
+            panic!("not TCP");
+        };
+        assert!(tcp.syn() && tcp.ack());
+        let (seq, ack) = (1u32, tcp.sequence_number().wrapping_add(1));
+
+        stack.send(client_segment(seq, ack, &[], |b| b)).await.unwrap();
+        stack.send(client_segment(seq, ack, data, |b| b.psh())).await.unwrap();
+        let end = seq.wrapping_add(data.len() as u32);
+        let last = if fin {
+            client_segment(end, ack, &[], |b| b.fin())
+        } else {
+            client_segment(end, ack, &[], |b| b.rst())
+        };
+        stack.send(last).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The stack's own packets (acknowledgements) are not looked at; the
+        // stack is kept until the stream has been read.
+        tokio::spawn(async move {
+            let _stack = stack;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        stream
+    }
+
+    // A client that resets its connection: what it sent and nobody read yet
+    // is dropped, and the reader is told it was a reset, not an end of
+    // stream (an exit passes the reset on, so the server's side discards
+    // its queue too, rather than finishing a transfer nobody wants).
+    #[tokio::test]
+    async fn a_reset_is_reported_as_one() {
+        let mut stream = send_then_close(b"hello", false).await;
+        let err = read_some(&mut stream).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        let err = std::future::poll_fn(|cx| {
+            tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut stream), cx, b"x")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// One read: what it got, empty at the end of stream.
+    async fn read_some(stream: &mut super::TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        let mut rb = tokio::io::ReadBuf::new(&mut buf);
+        std::future::poll_fn(|cx| {
+            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut *stream), cx, &mut rb)
+        })
+        .await?;
+        Ok(rb.filled().to_vec())
+    }
+
+    // An orderly close still delivers everything, then the end of stream.
+    #[tokio::test]
+    async fn a_fin_delivers_the_data_then_the_end() {
+        let mut stream = send_then_close(b"hello", true).await;
+        let mut got = Vec::new();
+        loop {
+            let part = tokio::time::timeout(Duration::from_secs(2), read_some(&mut stream))
+                .await
+                .unwrap()
+                .unwrap();
+            if part.is_empty() {
+                break;
+            }
+            got.extend(part);
+        }
+        assert_eq!(got, b"hello");
     }
 }

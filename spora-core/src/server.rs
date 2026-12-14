@@ -349,6 +349,139 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountedIo<T> {
     }
 }
 
+/// The exit's socket toward a TCP destination, paced to the client where
+/// its kernel would otherwise buffer far ahead of it.
+///
+/// The kernel keeps taking the destination's data into the socket's
+/// receive buffer while the copy waits on the netstack, and the netstack
+/// holds up to two buffers more per connection. Android opens every TCP
+/// socket with megabytes of receive buffer (6 MiB on a phone's cellular
+/// defaults), so a phone sharing over a slow uplink pulled many times what
+/// reached the client: a speed test's sixteen downloads took 12 MB in
+/// through its downlink for 3 MB delivered, the rest thrown away when the
+/// test reset them (the netns lab, with those defaults: 59 MB for 3.5).
+///
+/// On such a socket both are held to the client's pace: the netstack
+/// connection is paced ([`netstack_smoltcp::SendAllowance`]: about two
+/// seconds of what the client acknowledges), and the socket's receive
+/// buffer is set to that allowance and follows it, up to [`RCVBUF_OPEN`]
+/// while the client takes everything (the kernel cuts that to what the
+/// host allows). The window the destination sees still covers the
+/// allowance, so a destination whose round trip is shorter loses nothing
+/// (lab, same defaults: 10 MB for 4.3, the same goodput, a 26 Mbit/s
+/// download unchanged).
+///
+/// A socket that starts smaller (desktop Linux 128 KiB, macOS, Windows) is
+/// left alone, unpaced: its kernel only grows the buffer as the copy reads,
+/// and pacing it starved the tunnel in the lab instead (Linux grows the
+/// window it offers a destination slowly from a small start, so a server
+/// whose acknowledgements wait behind the tunnel's on the same uplink fell
+/// behind the client).
+struct PacedSocket {
+    stream: TcpStream,
+    /// Set while the socket follows the netstack's allowance.
+    allowance: Option<netstack_smoltcp::SendAllowance>,
+    /// What was last asked for.
+    asked: Option<usize>,
+    next_check: Instant,
+}
+
+/// A receive buffer the kernel opens a socket with at least this large is
+/// paced (see [`PacedSocket`]).
+const RCVBUF_LARGE_START: usize = 1 << 20;
+/// Asked for while a paced connection's client takes everything.
+const RCVBUF_OPEN: usize = 4 << 20;
+/// How often a paced socket's receive buffer is compared with the allowance.
+const RCVBUF_CHECK: Duration = Duration::from_millis(100);
+
+/// The receive buffer to ask for, if any: the netstack's `limit` while it
+/// holds the connection to the client's pace, [`RCVBUF_OPEN`] once the
+/// client takes everything, and nothing when that is within a quarter of
+/// what was `asked` last (the allowance moves every 100 ms).
+fn rcvbuf_to_ask(limit: Option<usize>, asked: Option<usize>) -> Option<usize> {
+    let want = limit.unwrap_or(RCVBUF_OPEN);
+    match asked {
+        Some(asked) if want.abs_diff(asked) <= asked / 4 => None,
+        _ => Some(want),
+    }
+}
+
+impl PacedSocket {
+    fn new(stream: TcpStream, allowance: netstack_smoltcp::SendAllowance) -> Self {
+        let large = socket2::SockRef::from(&stream)
+            .recv_buffer_size()
+            .is_ok_and(|n| n >= RCVBUF_LARGE_START);
+        if large {
+            allowance.pace();
+        }
+        Self {
+            stream,
+            allowance: large.then_some(allowance),
+            asked: None,
+            next_check: Instant::now(),
+        }
+    }
+
+    /// Have the socket's close reset the connection, discarding whatever
+    /// the kernel still holds to send (`SO_LINGER` 0).
+    fn abort(&self) {
+        if let Err(e) = self.stream.set_zero_linger() {
+            debug!("exit socket closes without a reset: {e}");
+        }
+    }
+
+    fn follow_allowance(&mut self) {
+        let Some(allowance) = &self.allowance else {
+            return;
+        };
+        let now = Instant::now();
+        if now < self.next_check {
+            return;
+        }
+        self.next_check = now + RCVBUF_CHECK;
+        let Some(size) = rcvbuf_to_ask(allowance.limit(), self.asked) else {
+            return;
+        };
+        match socket2::SockRef::from(&self.stream).set_recv_buffer_size(size) {
+            Ok(()) => self.asked = Some(size),
+            Err(e) => {
+                debug!("receive buffer of an exit socket left as it was: {e}");
+                self.allowance = None;
+            }
+        }
+    }
+}
+
+impl AsyncRead for PacedSocket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.follow_allowance();
+        Pin::new(&mut this.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PacedSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 /// How long the exit waits for its outbound connect before giving up on the
 /// destination. A backstop, not the primary release: the primary is the
 /// inner-side watch in [`dial_watching_inner`] (a client that gives up
@@ -502,7 +635,8 @@ async fn handle_tcp_streams(
                                 .as_ref()
                                 .map(|f| (f.up.clone(), f.down.clone()))
                                 .unwrap_or_default();
-                            let mut counted = CountedIo { inner: remote_stream, up, down };
+                            let paced = PacedSocket::new(remote_stream, stream.send_allowance());
+                            let mut counted = CountedIo { inner: paced, up, down };
                             if !stash.is_empty()
                                 && let Err(e) = counted.write_all(&stash).await
                             {
@@ -522,6 +656,11 @@ async fn handle_tcp_streams(
                                     }
                                 }
                                 Err(e) => {
+                                    // Whichever side failed (the client's
+                                    // reset most often), the other is reset
+                                    // too: a graceful close would still send
+                                    // the server everything the kernel holds.
+                                    counted.inner.abort();
                                     warn!(
                                         target: FLOW_LOG_TARGET,
                                         "failed to copy tcp stream {:?}=>{:?}, err: {:?}", local, remote, e
@@ -1232,6 +1371,32 @@ mod tests {
         );
 
         cancel.cancel();
+    }
+
+    /// A paced exit socket's receive buffer: the netstack's limit while it
+    /// holds the connection to the client's pace, open once the client takes
+    /// everything, and left alone for changes within a quarter.
+    #[test]
+    fn paced_receive_buffer_follows_the_allowance() {
+        // First look: the start allowance, whatever the kernel opened with.
+        assert_eq!(rcvbuf_to_ask(Some(64 << 10), None), Some(64 << 10));
+        assert_eq!(rcvbuf_to_ask(Some(70 << 10), Some(64 << 10)), None);
+        assert_eq!(
+            rcvbuf_to_ask(Some(200 << 10), Some(64 << 10)),
+            Some(200 << 10)
+        );
+        assert_eq!(
+            rcvbuf_to_ask(Some(40 << 10), Some(64 << 10)),
+            Some(40 << 10)
+        );
+        // The client takes everything: open, once.
+        assert_eq!(rcvbuf_to_ask(None, Some(200 << 10)), Some(RCVBUF_OPEN));
+        assert_eq!(rcvbuf_to_ask(None, Some(RCVBUF_OPEN)), None);
+        // And back to its pace when it slows down.
+        assert_eq!(
+            rcvbuf_to_ask(Some(300 << 10), Some(RCVBUF_OPEN)),
+            Some(300 << 10)
+        );
     }
 
     /// The netstack itself answers the client's keepalive: smoltcp's

@@ -459,12 +459,39 @@ impl ClientHandle {
         opts: TcpOpts,
         echo: Option<SocketAddr>,
     ) -> Result<crate::traffic::ParallelStats, String> {
-        let server = server.into();
+        self.tcp_parallel(server.into(), flows, false, duration, opts, echo)
+    }
+
+    /// `flows` parallel uploads to `server` (the wan SINK service) for
+    /// `duration`, each sending as fast as it is taken and reset at the
+    /// deadline, with an echo alongside like
+    /// [`tcp_download_parallel`](Self::tcp_download_parallel).
+    pub fn tcp_upload_parallel(
+        &self,
+        server: impl Into<SocketAddr>,
+        flows: usize,
+        duration: Duration,
+        opts: TcpOpts,
+        echo: Option<SocketAddr>,
+    ) -> Result<crate::traffic::ParallelStats, String> {
+        self.tcp_parallel(server.into(), flows, true, duration, opts, echo)
+    }
+
+    fn tcp_parallel(
+        &self,
+        server: SocketAddr,
+        flows: usize,
+        upload: bool,
+        duration: Duration,
+        opts: TcpOpts,
+        echo: Option<SocketAddr>,
+    ) -> Result<crate::traffic::ParallelStats, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.cmds
             .send(TrafficCmd::TcpDownloadParallel {
                 server,
                 flows,
+                upload,
                 duration,
                 opts,
                 echo,
@@ -474,7 +501,7 @@ impl ClientHandle {
         recv_result(
             rx,
             duration + Duration::from_secs(30),
-            "parallel tcp download",
+            "parallel tcp transfer",
         )
     }
 

@@ -691,8 +691,8 @@ fn samples_and_ends(told: &Told) -> Vec<String> {
 /// default) still leaves a sample with what it carried, and a record's
 /// subscriber is told it before it is told the session ended: for a session
 /// a newer client replaced, one the peer closed, and one that was up when
-/// its share stopped (whose own end comes after the record's close, so its
-/// sample comes just ahead of the close).
+/// its share stopped (whose own end usually comes after the record's close,
+/// so its sample comes just ahead of the close).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_shorter_than_the_sample_interval_leaves_its_totals() {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -741,8 +741,16 @@ async fn a_session_shorter_than_the_sample_interval_leaves_its_totals() {
     // The share stops with the second session up.
     let exit_record = session.record.clone();
     session.stop().await;
+    // The stop cancels the session as the share loop closes the record, on
+    // other worker threads, so the session's end can still beat the close.
+    // When it does, it is the share stopping, after the session's sample.
+    let mut exit_lines = samples_and_ends(&exit_told);
+    let stopped = format!("end Some({last})/None local_shutdown");
+    if exit_lines.get(3) == Some(&stopped) {
+        exit_lines.remove(3);
+    }
     assert_eq!(
-        samples_and_ends(&exit_told),
+        exit_lines,
         [
             format!("sample Some({replaced})/None tx 20000 rx 20000"),
             format!("end Some({replaced})/None replaced"),

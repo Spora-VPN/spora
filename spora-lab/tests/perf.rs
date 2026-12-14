@@ -134,7 +134,7 @@ fn establish(
 }
 
 /// The shared shaped-50mbit saturation body: download 16 MiB (gate ≥ 25)
-/// and upload 8 MiB (gate ≥ 28), recorded as
+/// and upload 32 MiB (gate ≥ 28), recorded as
 /// `{download,upload}_mbps.<path>.shaped50`.
 ///
 /// Gate calibration (16-core dev machine, 4 runs, debug build):
@@ -151,9 +151,24 @@ fn establish(
 ///   grows CC on the share side; gate at 25 (50% of shaping): worst observed
 ///   pass keeps ~6× the noise band as headroom, while the known failure
 ///   modes land far below (64 KiB-window collapse ≈ 12, CC/stall bugs ≈ 0).
-/// - upload 38.7–44.4 Mbit/s (noise band 5.7, one 38.7 dip among eight
-///   samples). The specced 35 would leave the worst pass only 3.7 of
-///   headroom — flippable; gate at 28 (~1.9× the band below the worst pass).
+///   Since c54abc7 (the tunnel's own congestion control and CoDel queue)
+///   GitHub's runners measure 41.6–43.1.
+/// - upload 42.7–43.0 Mbit/s (4-CPU VM, 24 runs, relay and direct). The
+///   upload was 8 MiB until c54abc7's CoDel queue, which now and then drops
+///   a datagram on the client's egress. Where that drop lands in the
+///   upload's last round trip, the FIN arrives behind the hole, the share's
+///   netstack (smoltcp) disregards a FIN it cannot place yet, and the lab's
+///   sender (smoltcp too, with no tail-loss probe) sends it again only when
+///   its retransmission timer fires, at least a second later. A client OS
+///   probes the tail within a few round trips. Over 8 MiB the queue crossed
+///   CoDel's target at the same moment of every upload, about 65 ms before
+///   its end: runners measured 39.2–41.0 and once 25.2, the VM 38.8–40.4
+///   and 24.5–25.2 in a third of its relay runs, each slow run exactly one
+///   timer (+1.03 s). Over 32 MiB the end falls anywhere in CoDel's cycle
+///   and a stall costs 13% (about 37); the VM had none in 24 runs. Gate at
+///   28: a run with one stall keeps 9 of headroom and one with two (about
+///   32) passes, while 35% of the rate lost for good fails, as do the
+///   known failure modes (64 KiB-window collapse ≈ 12, CC/stall bugs ≈ 0).
 fn shaped_saturation(client: &ClientHandle, path: &str) -> Result<(), String> {
     const DOWNLOAD_GATE: f64 = 25.0;
     const UPLOAD_GATE: f64 = 28.0;
@@ -170,7 +185,7 @@ fn shaped_saturation(client: &ClientHandle, path: &str) -> Result<(), String> {
 
     // The upload sender is the lab's own smoltcp stack (not the production
     // netstack), hence the slightly laxer gate.
-    let ul = client.tcp_upload(svc(TCP_SINK_PORT), 8 * MIB, perf_opts(), BULK_TIMEOUT)?;
+    let ul = client.tcp_upload(svc(TCP_SINK_PORT), 32 * MIB, perf_opts(), BULK_TIMEOUT)?;
     let ul_mbps = ul.throughput_mbps();
     metrics::record(
         &format!("upload_mbps.{path}.shaped50"),

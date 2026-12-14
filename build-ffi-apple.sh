@@ -8,17 +8,21 @@
 #   <OUT>/include/spora_ffiFFI.h             C header
 #   <OUT>/include/module.modulemap           clang modulemap for the header
 #
-# Usage: ./build-ffi-apple.sh [--debug]
+# Usage: ./build-ffi-apple.sh [--debug] [--ios]
+#   --ios also builds <OUT>/lib-ios (device) and <OUT>/lib-ios-sim (arm64
+#   simulator) for the iPhone app
 # Env:   SPORA_MAC_OUT (default: ../spora-mac/rust-out)
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
 PROFILE="release"
+IOS=0
 CARGO_PROFILE_FLAG="--release"
 for arg in "$@"; do
   case "$arg" in
     --debug) PROFILE="debug"; CARGO_PROFILE_FLAG="" ;;
+    --ios) IOS=1 ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
@@ -47,6 +51,20 @@ lipo -create \
   "target/x86_64-apple-darwin/$PROFILE/$LIB" \
   -output "$OUT/lib/$LIB"
 lipo -info "$OUT/lib/$LIB"
+
+if [ "$IOS" = 1 ]; then
+  # The iPhone app: one library per SDK (a device and a simulator slice of
+  # the same architecture cannot share a fat file), beside the Mac's.
+  export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
+  echo "==> Building spora-ffi staticlib for iOS ($PROFILE)"
+  for pair in "aarch64-apple-ios:lib-ios" "aarch64-apple-ios-sim:lib-ios-sim"; do
+    t="${pair%%:*}"; dir="${pair##*:}"
+    rustup target add "$t" >/dev/null 2>&1 || true
+    cargo build -p spora-ffi --lib $CARGO_PROFILE_FLAG --target "$t"
+    mkdir -p "$OUT/$dir"
+    cp "target/$t/$PROFILE/$LIB" "$OUT/$dir/$LIB"
+  done
+fi
 
 echo "==> Generating Swift bindings"
 # uniffi-bindgen reads metadata from a built library. Use the host-arch dylib

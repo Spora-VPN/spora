@@ -2321,6 +2321,12 @@ fn print_record(r: &Record, samples: bool) {
         if let Some(p) = step.path {
             where_.push(p.to_string());
         }
+        if let Some(ms) = step.answer_ms {
+            where_.push(format!("answered at {ms}ms"));
+        }
+        if let Some(s) = step.route_src {
+            where_.push(format!("from {s}"));
+        }
         println!(
             "{:>8}ms  {:<17} {:<9} {:<18} {:<32} {}",
             step.at_ms,

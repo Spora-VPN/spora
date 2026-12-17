@@ -40,7 +40,7 @@ use crate::identity::{
 use crate::neg::{NegChannel, SignalNegChannel};
 use crate::record::{
     Carrier, EndpointRef, Fault, MtuSource, Outcome, PathKind, PathState, Reason, Recorder, Role,
-    RttSource, StepKind,
+    RttSource, StepHandle, StepKind,
 };
 use crate::server::TunnelError;
 pub use crate::server::is_local_address;
@@ -52,6 +52,8 @@ use crate::transport::keepalive::{
     KeepAliveConfig, KeepAliveMode, KeepAliveTransport, LinkCounters,
 };
 use crate::transport::upgradable::{UpgradeSender, upgradable_transport};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 pub use relay_client::RegisterTarget;
 use relay_client::protocol::RegisterKind;
 
@@ -226,6 +228,19 @@ pub struct Timings {
     /// (connect + preamble). A parked connection that lasts twice this was
     /// taken by the relay: when it is closed later, that is no refusal.
     pub relay_dial_timeout: Duration,
+    /// The client's relay dial: how long an endpoint's QUIC attempt may go
+    /// without any answer before the next endpoint is tried beside it (UDP
+    /// relays and relay-less `Direct` endpoints). A kernel route is no proof
+    /// that packets arrive: a dead IPv6 address would otherwise cost the
+    /// whole `relay_dial_timeout` before the IPv4 one was tried. The earlier
+    /// attempt is not given up: each runs to its own `relay_dial_timeout`,
+    /// the first to finish its handshake is the only one that presents the
+    /// secret and the others are closed, so a share slower than this costs
+    /// nothing. nz and TCP endpoints run alone. The default leaves quinn room
+    /// for one resend of its first Initial (about 1 s in: the core sets no
+    /// initial RTT, so quinn starts from 333 ms). Zero, or anything not under
+    /// `relay_dial_timeout`, tries the endpoints one at a time.
+    pub relay_dial_stagger: Duration,
     /// Adaptive keepalive: send-silence gap that re-activates probing.
     pub keepalive_idle_threshold: Duration,
     /// Adaptive keepalive: how long to wait for a ping response.
@@ -257,6 +272,7 @@ impl Default for Timings {
             endpoint_exchange_timeout: Duration::from_secs(10),
             stun_query_timeout: Duration::from_secs(3),
             relay_dial_timeout: Duration::from_secs(8),
+            relay_dial_stagger: Duration::from_millis(1500),
             keepalive_idle_threshold: Duration::from_secs(20),
             keepalive_response_timeout: Duration::from_secs(3),
             keepalive_inbound_grace: Duration::from_secs(5),
@@ -2201,14 +2217,144 @@ fn resolve_for_dial(
     }
 }
 
-/// Try each relay (already ordered IPv6-first) until one bootstraps a
-/// relay-via session, time-boxing each attempt by `relay_dial_timeout` so a
-/// dead/censored relay — or one the sharer never registered with (a family
-/// mismatch looks identical: the Initial is silently dropped) — fails over to
-/// the next instead of stalling. Returns the last error if all fail.
+/// One endpoint's attempt in a relay dial ([`dial_relays`]).
+struct DialAttempt {
+    addr: SocketAddr,
+    protocol: RelayProtocol,
+    /// Its `relay_dial` step, until concluded.
+    step: Option<StepHandle>,
+    /// A QUIC attempt's `handshake` step (it covers the authentication too),
+    /// until concluded. The dial concludes it: the handshake's future may be
+    /// dropped before it ends.
+    handshake: Option<StepHandle>,
+    started: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    /// How long after `started` the far end first answered (QUIC: its first
+    /// flight read), once it has.
+    answered: Arc<std::sync::OnceLock<Duration>>,
+    /// Dials in one go, proving the secret on the way: nothing runs beside it.
+    alone: bool,
+}
+
+impl DialAttempt {
+    fn relay_dial_step(&mut self) -> Option<StepHandle> {
+        let step = self.step.take()?;
+        Some(match self.answered.get() {
+            Some(d) => step.answer_ms(d.as_millis() as u64),
+            None => step,
+        })
+    }
+
+    /// The attempt failed. Says whether that was silence: a timeout with
+    /// nothing back.
+    fn conclude_failed(&mut self, e: &Fault) -> bool {
+        warn!("relay {} dial failed: {e}", self.addr);
+        if let Some(h) = self.handshake.take() {
+            h.fail_with(e);
+        }
+        if let Some(step) = self.relay_dial_step() {
+            step.fail_with(e);
+        }
+        self.answered.get().is_none() && is_silence(e.reason)
+    }
+
+    /// Another endpoint won the dial while this one was still under way.
+    fn conclude_superseded(&mut self, winner: SocketAddr) {
+        let why = format!("{winner} answered first");
+        if let Some(h) = self.handshake.take() {
+            h.skip(Reason::Cancelled, why.clone());
+        }
+        if let Some(step) = self.relay_dial_step() {
+            step.skip(Reason::Cancelled, why);
+        }
+    }
+
+    fn conclude_ok(&mut self, peer: SocketAddr) {
+        if let Some(h) = self.handshake.take() {
+            h.peer(peer).ok();
+        }
+        if let Some(step) = self.relay_dial_step() {
+            step.ok();
+        }
+    }
+}
+
+/// How far an attempt of a relay dial got.
+enum Reached {
+    /// A QUIC handshake finished; nothing secret has been sent on it yet.
+    Handshake(quinn::Connection),
+    /// A carrier that dials in one go came back authenticated.
+    Session(Box<carrier::PeerSession>),
+}
+
+enum DialEvent {
+    Reached(usize, Result<Reached, Fault>),
+    Authenticated(Result<Box<e2e::E2eSession>, Fault>),
+    Timer,
+}
+
+type AttemptFuture<'a> = Pin<Box<dyn Future<Output = (usize, Result<Reached, Fault>)> + Send + 'a>>;
+type AuthFuture<'a> = Pin<Box<dyn Future<Output = Result<e2e::E2eSession, Fault>> + Send + 'a>>;
+
+/// When a relay dial may start its next attempt (of `next`'s protocol): at
+/// once when nothing is open; otherwise once the newest attempt still under
+/// way has gone `stagger` without an answer, as long as nothing has
+/// answered, no handshake is finished or being authenticated (`busy`), and
+/// neither the next attempt nor any open one runs alone. `None`: not by time
+/// alone (an attempt ending changes it).
+fn start_at(
+    next: RelayProtocol,
+    attempts: &[DialAttempt],
+    live: &[usize],
+    busy: bool,
+    stagger: Option<Duration>,
+) -> Option<tokio::time::Instant> {
+    if live.is_empty() && !busy {
+        return Some(tokio::time::Instant::now());
+    }
+    let stagger = stagger?;
+    if busy || !carrier::may_overlap(next) {
+        return None;
+    }
+    let mut newest = None;
+    for &i in live {
+        let a = &attempts[i];
+        if a.alone || a.answered.get().is_some() {
+            return None;
+        }
+        newest = newest.max(Some(a.started));
+    }
+    newest.map(|t| t + stagger)
+}
+
+/// Try the relay endpoints (already ordered IPv6-first) until one
+/// bootstraps a relay-via session. Returns the last error if all fail.
 ///
-/// `silent` is the run's memory of endpoints that timed out while a later
-/// one worked: they are tried last, and this pass's outcome updates it.
+/// Attempts overlap. Each has `relay_dial_timeout`; the next endpoint starts
+/// once the newest attempt has gone `relay_dial_stagger` without any answer
+/// (or at once, when every attempt so far has failed), and the earlier
+/// attempts keep going. An address the kernel has a route to but whose
+/// packets vanish (broken IPv6 is the usual one) so costs the stagger, not
+/// the timeout, and a share that is merely slower than the stagger keeps its
+/// first attempt. A dead or censored relay, one the sharer never registered
+/// with (a family mismatch looks identical: the Initial is silently dropped)
+/// and a slow share all look alike within the stagger; overlapping instead
+/// of giving up means the client never has to tell them apart. Once
+/// anything has answered, nothing more is started: that attempt is about to
+/// finish.
+///
+/// Only one attempt ever presents the secret. The share serves one session,
+/// the newest authenticated one replacing the one before, so the client must
+/// never have it authenticate two. The first QUIC handshake to finish is
+/// authenticated (if that fails, the next finished one is), and the others
+/// are closed unauthenticated once it is in. A carrier whose dial proves the
+/// secret in one go (nz, TCP: see `carrier::may_overlap`) runs alone.
+/// Attempts that reach the share's one listener do not collide there: each
+/// has a first QUIC ID of its own (the random tail after the routing
+/// prefix).
+///
+/// `silent` is the run's memory of endpoints that went silent while a later
+/// one worked: they are tried last, and this dial's outcome updates it.
 #[allow(clippy::too_many_arguments)]
 async fn dial_relays(
     relay_addrs: &[(SocketAddr, RelayProtocol)],
@@ -2232,68 +2378,236 @@ async fn dial_relays(
             ordered.iter().map(|(a, _)| *a).collect::<Vec<_>>()
         );
     }
-    let mut timed_out: Vec<SocketAddr> = Vec::new();
+    let full = config.timings.relay_dial_timeout;
+    let stagger = Some(config.timings.relay_dial_stagger).filter(|s| !s.is_zero() && *s < full);
+    let timed_out = move |addr: SocketAddr| {
+        Fault::new(
+            Reason::ConnectTimeout,
+            format!("relay {addr} dial timed out after {full:?}"),
+        )
+    };
+
+    let mut pending: std::collections::VecDeque<_> = ordered.into();
+    let mut attempts: Vec<DialAttempt> = Vec::new();
+    // The attempts whose handshake (an attempt that runs alone: whole dial)
+    // is still under way, by their index in `attempts`.
+    let mut running: FuturesUnordered<AttemptFuture<'_>> = FuturesUnordered::new();
+    let mut live: Vec<usize> = Vec::new();
+    // Handshakes that finished while another was being authenticated, and
+    // the one being authenticated.
+    let mut finished: std::collections::VecDeque<(usize, quinn::Connection)> =
+        std::collections::VecDeque::new();
+    let mut authenticating: Option<(usize, AuthFuture<'_>)> = None;
+    let mut went_silent: Vec<SocketAddr> = Vec::new();
     let mut last_err: Option<Fault> = None;
-    for (relay_addr, protocol) in ordered {
-        // One step per endpoint tried, so a record shows every relay that was
-        // attempted and how each one refused — not just the last one, which
-        // is all the returned error can carry.
-        let step = rec
-            .step_now(StepKind::RelayDial)
-            .via(relay_addr)
-            .carrier(Carrier::of_protocol(protocol))
-            .path(PathKind::of_protocol(protocol));
-        let attempt = dial_initiator(
-            relay_addr,
-            protocol,
-            token,
-            config,
-            cancel.clone(),
-            keepalive_knob.clone(),
-            keepalive_waker.clone(),
-            rec,
-            session,
-        );
-        match tokio::time::timeout(config.timings.relay_dial_timeout, attempt).await {
-            Ok(Ok(transport)) => {
-                step.ok();
-                silent
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .learn(relay_addr, &timed_out, source);
-                return Ok(transport);
+
+    let won = loop {
+        // Start whatever may start now.
+        while let Some(&(addr, protocol)) = pending.front() {
+            let busy = authenticating.is_some() || !finished.is_empty();
+            match start_at(protocol, &attempts, &live, busy, stagger) {
+                Some(t) if t <= tokio::time::Instant::now() => {}
+                _ => break,
             }
-            Ok(Err(e)) => {
-                warn!("relay {} dial failed: {}", relay_addr, e);
-                step.fail_with(&e);
-                if is_silence(e.reason) {
-                    timed_out.push(relay_addr);
+            pending.pop_front();
+            if let Some(&newest) = live.last() {
+                info!(
+                    "relay {} has not answered in {:?}: trying {} beside it",
+                    attempts[newest].addr, config.timings.relay_dial_stagger, addr
+                );
+            }
+            // One step per endpoint tried, so a record shows every relay
+            // that was attempted and how each one refused — not just the
+            // last one, which is all the returned error can carry.
+            let step = rec
+                .step_now(StepKind::RelayDial)
+                .via(addr)
+                .carrier(Carrier::of_protocol(protocol))
+                .path(PathKind::of_protocol(protocol))
+                .route_src(route_source_kind(&config.protector, addr));
+            let ctx = carrier::DialCtx {
+                target: addr,
+                cert_hash: token.cert_hash,
+                routing_hash: token.routing_hash(),
+                secret: token.secret,
+                protector: &config.protector,
+                timings: &config.timings,
+                expect_ack: true,
+                rec,
+            };
+            let index = attempts.len();
+            let started = tokio::time::Instant::now();
+            let deadline = started + full;
+            let answered: Arc<std::sync::OnceLock<Duration>> = Arc::default();
+            let alone = !carrier::may_overlap(protocol);
+            let (fut, handshake): (AttemptFuture<'_>, _) = if alone {
+                let fut = Box::pin(async move {
+                    let client = carrier::relay_client_for(protocol);
+                    let reached = match tokio::time::timeout_at(deadline, client.dial(ctx)).await {
+                        Ok(Ok(session)) => Ok(Reached::Session(Box::new(session))),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(timed_out(addr)),
+                    };
+                    (index, reached)
+                });
+                (fut, None)
+            } else {
+                let start = carrier::quic_start(&ctx, protocol == RelayProtocol::UdpQuic);
+                let carrier::QuicStart {
+                    connecting,
+                    handshake,
+                } = match start {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!("relay {addr} dial failed: {e}");
+                        step.fail_with(&e);
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let on_answer = {
+                    let answered = answered.clone();
+                    move || {
+                        let _ = answered.set(started.elapsed());
+                    }
+                };
+                let fut = Box::pin(async move {
+                    let handshake = e2e::client_handshake(connecting, on_answer);
+                    let reached = match tokio::time::timeout_at(deadline, handshake).await {
+                        Ok(Ok(conn)) => Ok(Reached::Handshake(conn)),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(timed_out(addr)),
+                    };
+                    (index, reached)
+                });
+                (fut as AttemptFuture<'_>, Some(handshake))
+            };
+            running.push(fut);
+            live.push(index);
+            attempts.push(DialAttempt {
+                addr,
+                protocol,
+                step: Some(step),
+                handshake,
+                started,
+                deadline,
+                answered,
+                alone,
+            });
+        }
+
+        // Present the secret on the next finished handshake.
+        if authenticating.is_none()
+            && let Some((index, conn)) = finished.pop_front()
+        {
+            let addr = attempts[index].addr;
+            let deadline = attempts[index].deadline;
+            let secret = token.secret;
+            let auth: AuthFuture<'_> = Box::pin(async move {
+                match tokio::time::timeout_at(
+                    deadline,
+                    e2e::client_authenticate(conn, &secret, true),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(timed_out(addr)),
+                }
+            });
+            authenticating = Some((index, auth));
+        }
+
+        let wake_at = pending.front().and_then(|&(_, protocol)| {
+            let busy = authenticating.is_some() || !finished.is_empty();
+            start_at(protocol, &attempts, &live, busy, stagger)
+        });
+        let event = tokio::select! {
+            r = async { authenticating.as_mut().expect("guarded").1.as_mut().await },
+                if authenticating.is_some() => DialEvent::Authenticated(r.map(Box::new)),
+            Some((index, r)) = running.next(), if !running.is_empty() => DialEvent::Reached(index, r),
+            _ = tokio::time::sleep_until(wake_at.unwrap_or_else(tokio::time::Instant::now)),
+                if wake_at.is_some() => DialEvent::Timer,
+            else => break None,
+        };
+        match event {
+            DialEvent::Timer => {}
+            DialEvent::Reached(index, Ok(Reached::Handshake(conn))) => {
+                live.retain(|&i| i != index);
+                finished.push_back((index, conn));
+            }
+            DialEvent::Reached(index, Ok(Reached::Session(session))) => {
+                live.retain(|&i| i != index);
+                break Some((index, *session));
+            }
+            DialEvent::Reached(index, Err(e)) => {
+                live.retain(|&i| i != index);
+                if attempts[index].conclude_failed(&e) {
+                    went_silent.push(attempts[index].addr);
                 }
                 last_err = Some(e);
             }
-            Err(_) => {
-                warn!(
-                    "relay {} dial timed out after {:?}",
-                    relay_addr, config.timings.relay_dial_timeout
-                );
-                let f = Fault::new(
-                    Reason::ConnectTimeout,
-                    format!(
-                        "relay {relay_addr} dial timed out after {:?}",
-                        config.timings.relay_dial_timeout
-                    ),
-                );
-                step.fail_with(&f);
-                timed_out.push(relay_addr);
-                last_err = Some(f);
+            DialEvent::Authenticated(r) => {
+                let (index, _) = authenticating.take().expect("guarded");
+                match r {
+                    Ok(session) => break Some((index, carrier::PeerSession::from_quic(*session))),
+                    Err(e) => {
+                        attempts[index].conclude_failed(&e);
+                        last_err = Some(e);
+                    }
+                }
             }
         }
+    };
+
+    let Some((winner, peer)) = won else {
+        return Err(last_err.unwrap_or_else(|| Fault::new(Reason::NoRelays, "no relays to dial")));
+    };
+    // The others go unauthenticated: the finished handshakes are closed, and
+    // dropping the ones under way closes theirs.
+    for (_, conn) in finished.drain(..) {
+        conn.close(0u32.into(), b"another endpoint answered");
     }
-    Err(last_err.unwrap_or_else(|| Fault::new(Reason::NoRelays, "no relays to dial")))
+    drop(running);
+    let (relay_addr, protocol, winner_started) = {
+        let w = &attempts[winner];
+        (w.addr, w.protocol, w.started)
+    };
+    for (index, attempt) in attempts.iter_mut().enumerate() {
+        if index == winner || attempt.step.is_none() {
+            continue;
+        }
+        // Started before the winner and still nothing back: silent while a
+        // later endpoint worked.
+        if attempt.started < winner_started && attempt.answered.get().is_none() {
+            went_silent.push(attempt.addr);
+        }
+        attempt.conclude_superseded(relay_addr);
+    }
+    attempts[winner].conclude_ok(peer.remote_addr);
+    silent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .learn(relay_addr, &went_silent, source);
+    Ok(start_client_session(
+        peer,
+        relay_addr,
+        protocol,
+        token,
+        config,
+        cancel,
+        keepalive_knob,
+        keepalive_waker,
+        rec,
+        session,
+    ))
 }
 
+/// Put a session a relay dial brought up into service: its events, the
+/// record's `session_up`, its meters, the keepalive layer over it, the MTU
+/// report and the direct upgrade.
 #[allow(clippy::too_many_arguments)]
-async fn dial_initiator(
+fn start_client_session(
+    session: carrier::PeerSession,
     relay_addr: SocketAddr,
     protocol: RelayProtocol,
     token: &Token,
@@ -2303,25 +2617,8 @@ async fn dial_initiator(
     keepalive_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
     rec: &Recorder,
     live_session: &SessionSlot,
-) -> Result<IpTransport, Fault> {
-    // Select the client-side dialer for this endpoint's protocol. The returned
-    // session is end-to-end authenticated (cert-hash pinned + secret) whatever
-    // the protocol; the relay is never trusted. Relay path: require the sharer's
-    // accept ack so a bad/expired token fails here instead of reconnect-looping.
-    let client = carrier::relay_client_for(protocol);
-    debug!("dialing {} via {:?} carrier", relay_addr, client.protocol());
-    let session = client
-        .dial(carrier::DialCtx {
-            target: relay_addr,
-            cert_hash: token.cert_hash,
-            routing_hash: token.routing_hash(),
-            secret: token.secret,
-            protector: &config.protector,
-            timings: &config.timings,
-            expect_ack: true,
-            rec,
-        })
-        .await?;
+) -> IpTransport {
+    debug!("session up via {relay_addr} ({protocol:?} carrier)");
     let carrier::PeerSession {
         transport,
         remote_addr,
@@ -2500,7 +2797,7 @@ async fn dial_initiator(
         });
     }
 
-    Ok(transport)
+    transport
 }
 
 /// Open a record for one run, or a handle that does nothing when the platform
@@ -3891,6 +4188,17 @@ fn probe_udp_route(protector: &SocketProtector, peer: SocketAddr) -> RouteProbe 
             debug!("route probe to {peer} inconclusive: {e}");
             RouteProbe::Unknown
         }
+    }
+}
+
+/// What kind of local address this host would send to `peer` from (the
+/// record's `route_src`): the same lookup as [`check_udp_route`], and only
+/// the kind of its answer, never the address.
+fn route_source_kind(protector: &SocketProtector, peer: SocketAddr) -> record::RouteSource {
+    match probe_udp_route(protector, peer) {
+        RouteProbe::Source(ip) => record::RouteSource::of(ip),
+        RouteProbe::NoRoute(_) => record::RouteSource::None,
+        RouteProbe::Unknown => record::RouteSource::Unknown,
     }
 }
 

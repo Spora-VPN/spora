@@ -27,10 +27,10 @@ use quinn::Connection;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use crate::e2e::{E2eSession, client_connect};
+use crate::e2e::{E2eSession, client_authenticate, client_handshake, client_start};
 use crate::e2e_tls;
 use crate::identity::{CertHash, RelayProtocol, RoutingHash, SECRET_LEN};
-use crate::record::{Carrier, Fault, PathKind, Recorder, StepKind};
+use crate::record::{Carrier, Fault, PathKind, Reason, Recorder, StepHandle, StepKind};
 use crate::signal::SignalChannel;
 use crate::transport::IpTransport;
 use crate::{SocketProtector, Timings, bind_local_udp, check_udp_route};
@@ -116,8 +116,17 @@ pub(crate) type SessionFut<'a> =
 /// A client-side relay protocol: given a target, establish an authenticated
 /// end-to-end session with the peer.
 pub(crate) trait RelayClient: Send + Sync {
-    fn protocol(&self) -> RelayProtocol;
     fn dial<'a>(&'a self, ctx: DialCtx<'a>) -> SessionFut<'a>;
+}
+
+/// Whether a dial of this protocol may run beside another attempt of the
+/// same dial (see `dial_relays`): only where the client sees the handshake
+/// finish before anything proves the secret, so that it can present the
+/// secret on one attempt alone. The QUIC carriers ([`quic_start`]) do. nz
+/// proves the secret in its first message (the pre-shared key), and the
+/// TCP carrier dials in one go, so those run alone.
+pub(crate) fn may_overlap(protocol: RelayProtocol) -> bool {
+    matches!(protocol, RelayProtocol::UdpQuic | RelayProtocol::Direct)
 }
 
 /// The dialer for a protocol.
@@ -130,14 +139,23 @@ pub(crate) fn relay_client_for(protocol: RelayProtocol) -> Box<dyn RelayClient> 
     }
 }
 
-/// Shared QUIC dial (UDP relay + Direct): bind a local UDP socket in the
-/// target's family, pin the cert to `cert_hash`, handshake, authenticate
-/// with the secret. `rk_dcid` sets the first Initial's DCID to the routing
-/// hash — required on the relay path (it is how the dumb relay routes the
-/// Initial), harmful on a Direct dial (a shared DCID collides with the
-/// previous client's live/draining connection on the sharer's endpoint and
-/// the Initials are silently swallowed) — Direct uses random DCIDs.
-async fn quic_dial(ctx: DialCtx<'_>, rk_dcid: bool) -> Result<PeerSession, Fault> {
+/// A QUIC dial (UDP relay or Direct) whose first Initial is out, and nothing
+/// secret yet: [`client_handshake`] completes it, and only then does the
+/// caller decide whether to present the secret ([`client_authenticate`]).
+pub(crate) struct QuicStart {
+    pub connecting: quinn::Connecting,
+    /// The dial's `handshake` step, started: it covers the authentication
+    /// too, and the caller concludes it.
+    pub handshake: StepHandle,
+}
+
+/// The first half of a QUIC dial (UDP relay + Direct): bind a local UDP
+/// socket in the target's family, pin the cert to `cert_hash`, send the first
+/// Initial. `rk_dcid` gives that Initial the relay's routing ID (the routing
+/// prefix and a random tail, see `e2e::client_endpoint_with_dcid`): required
+/// on the relay path, where it is how the dumb relay routes the Initial; a
+/// Direct dial keeps quinn's random ID.
+pub(crate) fn quic_start(ctx: &DialCtx<'_>, rk_dcid: bool) -> Result<QuicStart, Fault> {
     let path = if rk_dcid {
         PathKind::Relay
     } else {
@@ -168,25 +186,52 @@ async fn quic_dial(ctx: DialCtx<'_>, rk_dcid: bool) -> Result<PeerSession, Fault
         ctx.timings,
         rk_dcid,
     )?;
-    // Handshake and authentication are one step here because `client_connect`
-    // does both and the codes it returns already tell them apart.
-    let hs = ctx
+    // Handshake and authentication are one step: the codes they fail with
+    // already tell them apart.
+    let handshake = ctx
         .rec
         .step_now(StepKind::Handshake)
         .via(ctx.target)
         .carrier(Carrier::Quic)
         .path(path);
-    let session = match client_connect(&endpoint, ctx.target, &ctx.secret, ctx.expect_ack).await {
-        Ok(s) => {
-            hs.peer(s.conn.remote_address()).ok();
-            s
+    match client_start(&endpoint, ctx.target) {
+        Ok(connecting) => Ok(QuicStart {
+            connecting,
+            handshake,
+        }),
+        Err(e) => {
+            handshake.fail_with(&e);
+            Err(e)
+        }
+    }
+}
+
+/// A whole QUIC dial in one go (see [`quic_start`]): the handshake within
+/// the dial's `relay_dial_timeout`, then the secret.
+async fn quic_dial(ctx: DialCtx<'_>, rk_dcid: bool) -> Result<PeerSession, Fault> {
+    let QuicStart {
+        connecting,
+        handshake,
+    } = quic_start(&ctx, rk_dcid)?;
+    let budget = ctx.timings.relay_dial_timeout;
+    let result = match tokio::time::timeout(budget, client_handshake(connecting, || {})).await {
+        Ok(Ok(conn)) => client_authenticate(conn, &ctx.secret, ctx.expect_ack).await,
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(Fault::new(
+            Reason::HandshakeTimeout,
+            format!("QUIC client handshake timed out after {budget:?}"),
+        )),
+    };
+    match result {
+        Ok(session) => {
+            handshake.peer(session.conn.remote_address()).ok();
+            Ok(PeerSession::from_quic(session))
         }
         Err(e) => {
-            hs.fail_with(&e);
-            return Err(e);
+            handshake.fail_with(&e);
+            Err(e)
         }
-    };
-    Ok(PeerSession::from_quic(session))
+    }
 }
 
 /// TCP/TLS relay dial: connect to the relay, send the CONNECT preamble (routing
@@ -315,9 +360,6 @@ pub(crate) fn protect_tcp(protector: &SocketProtector, tcp: &TcpStream) {
 /// The dumb UDP relay carrying end-to-end QUIC (today's default).
 pub(crate) struct UdpQuicRelayClient;
 impl RelayClient for UdpQuicRelayClient {
-    fn protocol(&self) -> RelayProtocol {
-        RelayProtocol::UdpQuic
-    }
     fn dial<'a>(&'a self, ctx: DialCtx<'a>) -> SessionFut<'a> {
         Box::pin(quic_dial(ctx, true))
     }
@@ -327,9 +369,6 @@ impl RelayClient for UdpQuicRelayClient {
 /// QUIC dial as `UdpQuic`; the sharer serves it without a relay.
 pub(crate) struct DirectRelayClient;
 impl RelayClient for DirectRelayClient {
-    fn protocol(&self) -> RelayProtocol {
-        RelayProtocol::Direct
-    }
     fn dial<'a>(&'a self, ctx: DialCtx<'a>) -> SessionFut<'a> {
         Box::pin(quic_dial(ctx, false))
     }
@@ -338,9 +377,6 @@ impl RelayClient for DirectRelayClient {
 /// A TCP relay carrying end-to-end TLS (stream-native; transport diversity).
 pub(crate) struct TcpTlsRelayClient;
 impl RelayClient for TcpTlsRelayClient {
-    fn protocol(&self) -> RelayProtocol {
-        RelayProtocol::TcpTls
-    }
     fn dial<'a>(&'a self, ctx: DialCtx<'a>) -> SessionFut<'a> {
         Box::pin(tcp_tls_dial(ctx))
     }
@@ -350,9 +386,6 @@ impl RelayClient for TcpTlsRelayClient {
 /// non-QUIC-shaped carrier for censored networks.
 pub(crate) struct NoiseUdpRelayClient;
 impl RelayClient for NoiseUdpRelayClient {
-    fn protocol(&self) -> RelayProtocol {
-        RelayProtocol::NoiseUdp
-    }
     fn dial<'a>(&'a self, ctx: DialCtx<'a>) -> SessionFut<'a> {
         Box::pin(noise_dial(ctx))
     }

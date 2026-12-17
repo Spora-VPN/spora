@@ -388,7 +388,9 @@ vocabulary! {
         SwapFailed => "swap_failed",
 
         // -- ordinary life ------------------------------------------------------
-        /// Cancelled locally (shutdown, or a superseding attempt).
+        /// Cancelled locally (shutdown, or a superseding attempt: a
+        /// client's `relay_dial` step concluded `skipped` with this code is
+        /// an attempt still under way when another endpoint's won the dial).
         Cancelled => "cancelled",
         /// Superseded: a newer session took this one's place.
         Replaced => "replaced",
@@ -477,6 +479,70 @@ vocabulary! {
         // The default too, so a description that names no kind still parses.
         #[default]
         Unknown => "unknown",
+    }
+}
+
+vocabulary! {
+    /// What kind of local address this host would send to a relay endpoint
+    /// from, by the kernel's route lookup before the dial: the kind only,
+    /// never the address. A route is no proof that packets arrive, and the
+    /// kind tells the common ways it is none apart: an IPv6 route that
+    /// leaves from a unique-local or a link-local address goes out where
+    /// nothing will carry it back.
+    RouteSource, fallback = Unknown, {
+        /// A globally routable address.
+        Global => "global",
+        /// IPv6 unique-local (`fc00::/7`): routable on its own network only.
+        UniqueLocal => "unique_local",
+        /// Link-local (`fe80::/10`, `169.254.0.0/16`).
+        LinkLocal => "link_local",
+        /// IPv4 private or shared space (RFC 1918, `100.64.0.0/10`): the
+        /// ordinary IPv4 address behind a NAT.
+        Private => "private",
+        /// Loopback.
+        Loopback => "loopback",
+        /// The kernel has no route there at all.
+        None => "none",
+        /// The lookup could not tell.
+        Unknown => "unknown",
+    }
+}
+
+impl RouteSource {
+    /// The kind of `ip` as a source address. A v4-mapped address is taken
+    /// as the IPv4 address it carries.
+    pub fn of(ip: std::net::IpAddr) -> Self {
+        use std::net::IpAddr;
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                if v4.is_loopback() {
+                    RouteSource::Loopback
+                } else if v4.is_link_local() {
+                    RouteSource::LinkLocal
+                } else if v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64) {
+                    RouteSource::Private
+                } else if v4.is_unspecified() {
+                    RouteSource::Unknown
+                } else {
+                    RouteSource::Global
+                }
+            }
+            IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                if v6.is_loopback() {
+                    RouteSource::Loopback
+                } else if first & 0xffc0 == 0xfe80 {
+                    RouteSource::LinkLocal
+                } else if first & 0xfe00 == 0xfc00 {
+                    RouteSource::UniqueLocal
+                } else if v6.is_unspecified() {
+                    RouteSource::Unknown
+                } else {
+                    RouteSource::Global
+                }
+            }
+        }
     }
 }
 
@@ -783,6 +849,17 @@ pub struct Step {
     pub carrier: Option<Carrier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathKind>,
+    /// `relay_dial` steps: how long after the attempt began the far end's
+    /// first answer arrived (a QUIC attempt's first flight from the share,
+    /// read), in milliseconds. Absent when nothing answered, and on
+    /// carriers that do not report it (nz, TCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_ms: Option<u64>,
+    /// `relay_dial` steps: what kind of local address the kernel's route to
+    /// the endpoint leaves from (never the address itself), or `none` for
+    /// no route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_src: Option<RouteSource>,
     /// What was being reached through: a relay, a STUN server, a peer's
     /// advertised endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1527,6 +1604,8 @@ impl Recorder {
             started: false,
             carrier: None,
             path: None,
+            answer_ms: None,
+            route_src: None,
             via: None,
             local: None,
             peer: None,
@@ -2111,6 +2190,8 @@ pub struct StepHandle {
     started: bool,
     carrier: Option<Carrier>,
     path: Option<PathKind>,
+    answer_ms: Option<u64>,
+    route_src: Option<RouteSource>,
     via: Option<String>,
     local: Option<String>,
     peer: Option<String>,
@@ -2143,6 +2224,18 @@ impl StepHandle {
 
     pub fn path(mut self, path: PathKind) -> Self {
         self.path = Some(path);
+        self
+    }
+
+    /// When the far end first answered, after the step began (`relay_dial`).
+    pub fn answer_ms(mut self, ms: u64) -> Self {
+        self.answer_ms = Some(ms);
+        self
+    }
+
+    /// The kind of the route's local source (`relay_dial`).
+    pub fn route_src(mut self, src: RouteSource) -> Self {
+        self.route_src = Some(src);
         self
     }
 
@@ -2213,6 +2306,8 @@ impl StepHandle {
             cycle: self.rec.cycle,
             carrier: self.carrier,
             path: self.path,
+            answer_ms: self.answer_ms,
+            route_src: self.route_src,
             via: self.via.clone(),
             local: self.local.clone(),
             peer: self.peer.clone(),
@@ -2594,6 +2689,7 @@ mod tests {
         unique(Role::ALL, Role::as_str);
         unique(RttSource::ALL, RttSource::as_str);
         unique(NetworkKind::ALL, NetworkKind::as_str);
+        unique(RouteSource::ALL, RouteSource::as_str);
     }
 
     #[test]
@@ -2607,6 +2703,67 @@ mod tests {
         for n in NetworkKind::ALL {
             assert_eq!(NetworkKind::from_code(n.as_str()), Some(*n));
         }
+        for r in RouteSource::ALL {
+            assert_eq!(RouteSource::from_code(r.as_str()), Some(*r));
+        }
+    }
+
+    /// A relay dial's step keeps when it was answered and the kind of its
+    /// route's source through a write and a read, and a reader that has
+    /// never heard of a kind still reads the step.
+    #[test]
+    fn relay_dial_answer_and_route_source_round_trip() {
+        let rec = Recorder::start(&RecordConfig::in_memory(), Role::Client, None, vec![], true);
+        rec.step(StepKind::RelayDial)
+            .via("[2001:db8::1]:443")
+            .answer_ms(1830)
+            .route_src(RouteSource::UniqueLocal)
+            .skip(Reason::Cancelled, "another endpoint answered first");
+        let snap = rec.snapshot().expect("in memory");
+        let step = snap
+            .steps_of(StepKind::RelayDial)
+            .next()
+            .expect("a relay_dial step");
+        let json = serde_json::to_string(&Entry::Step(step.clone())).expect("serializes");
+        assert!(json.contains(r#""answer_ms":1830"#), "{json}");
+        assert!(json.contains(r#""route_src":"unique_local""#), "{json}");
+        assert!(json.contains(r#""outcome":"skipped""#), "{json}");
+        let Entry::Step(back) = serde_json::from_str(&json).expect("parses") else {
+            panic!("expected a step")
+        };
+        assert_eq!(back.answer_ms, Some(1830));
+        assert_eq!(back.route_src, Some(RouteSource::UniqueLocal));
+        assert_eq!(back.reason, Some(Reason::Cancelled));
+
+        let newer = json.replace("unique_local", "anycast");
+        let Entry::Step(degraded) = serde_json::from_str(&newer).expect("parses") else {
+            panic!("expected a step")
+        };
+        assert_eq!(degraded.route_src, Some(RouteSource::Unknown));
+    }
+
+    #[test]
+    fn route_sources_by_address() {
+        let kind = |s: &str| RouteSource::of(s.parse().expect("an address"));
+        assert_eq!(kind("2001:db8::7"), RouteSource::Global);
+        assert_eq!(kind("2a02:6b8::1"), RouteSource::Global);
+        assert_eq!(kind("fd00:5350::1"), RouteSource::UniqueLocal);
+        assert_eq!(kind("fc12::1"), RouteSource::UniqueLocal);
+        assert_eq!(kind("fe80::1"), RouteSource::LinkLocal);
+        assert_eq!(kind("febf::1"), RouteSource::LinkLocal);
+        assert_eq!(kind("fec0::1"), RouteSource::Global);
+        assert_eq!(kind("::1"), RouteSource::Loopback);
+        assert_eq!(kind("::"), RouteSource::Unknown);
+        assert_eq!(kind("192.168.1.20"), RouteSource::Private);
+        assert_eq!(kind("10.1.2.3"), RouteSource::Private);
+        assert_eq!(kind("172.16.0.1"), RouteSource::Private);
+        assert_eq!(kind("100.64.0.1"), RouteSource::Private);
+        assert_eq!(kind("100.127.255.254"), RouteSource::Private);
+        assert_eq!(kind("100.128.0.1"), RouteSource::Global);
+        assert_eq!(kind("169.254.10.1"), RouteSource::LinkLocal);
+        assert_eq!(kind("127.0.0.1"), RouteSource::Loopback);
+        assert_eq!(kind("203.0.113.5"), RouteSource::Global);
+        assert_eq!(kind("::ffff:192.168.1.20"), RouteSource::Private);
     }
 
     /// A record written by a newer build must still be readable here.

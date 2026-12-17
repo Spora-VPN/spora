@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use spora_core::TunnelEvent;
 use spora_core::identity::Token;
+use spora_core::record::{Reason, Record, RecordConfig, RouteSource, StepKind, StepOutcome};
 use spora_lab::peers::{self, LabPeerOpts};
 use spora_lab::services;
 use spora_lab::topology::{Topology, TopologySpec};
@@ -34,6 +35,9 @@ fn main() {
             v4_only_sharer_on_a_dual_stack_relay,
             sharer_v4_path_down_v6_client_gets_through,
             sharer_v6_path_down_client_fails_over_to_v4,
+            v6_relay_blackholed_costs_only_the_stagger,
+            v6_replies_lost_client_connects_over_v4,
+            slow_share_on_both_families_authenticates_once,
         ],
         &["ip6tables"],
     );
@@ -698,5 +702,302 @@ fn sharer_v6_path_down_client_fails_over_to_v4() -> Result<(), String> {
 
     client.stop();
     sharer.stop();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// record helpers for the dial scenarios
+
+/// A fresh record directory for one scenario's peer.
+fn record_dir(scenario: &str, who: &str, topo: &Topology) -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("spora-lab-ipv6-{scenario}-{who}-{}", topo.id));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The first record in `dir` that satisfies `pred`, waited for.
+fn wait_record(
+    dir: &std::path::Path,
+    what: &str,
+    pred: impl Fn(&Record) -> bool,
+) -> Result<Record, String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let found = Record::read_dir(dir)
+            .map_err(|e| format!("read {}: {e}", dir.display()))?
+            .into_iter()
+            .map(|(_, r)| r)
+            .find(&pred);
+        match found {
+            Some(rec) => return Ok(rec),
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            None => return Err(format!("no record {what} in {}", dir.display())),
+        }
+    }
+}
+
+fn a_dial_worked(r: &Record) -> bool {
+    r.steps_of(StepKind::RelayDial)
+        .any(|s| s.outcome == StepOutcome::Ok)
+}
+
+/// The share authenticated exactly one attempt into one session, and
+/// replaced none.
+fn one_session_at_the_share(dir: &std::path::Path) -> Result<(), String> {
+    let rec = wait_record(dir, "with the exit's session", |r| {
+        r.steps_of(StepKind::SessionUp).next().is_some()
+    })?;
+    let sessions = rec.steps_of(StepKind::SessionUp).count();
+    let accepted = rec
+        .steps_of(StepKind::Accept)
+        .filter(|s| s.outcome == StepOutcome::Ok)
+        .count();
+    if sessions != 1 || accepted != 1 {
+        return Err(format!(
+            "the share authenticated {accepted} attempt(s) into {sessions} session(s), expected one"
+        ));
+    }
+    if rec
+        .steps_of(StepKind::SessionEnd)
+        .any(|s| s.reason == Some(Reason::Replaced))
+    {
+        return Err("a session at the share was replaced".into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 11. v6_relay_blackholed_costs_only_the_stagger
+//
+// The client has IPv6 and a route for it, but its packets to the relay's v6
+// address vanish (a network whose IPv6 is broken past the first hop: the
+// kernel has nothing to say, and an unconnected UDP socket never hears an
+// ICMP error anyway). The route check passes, so only time tells: once the
+// v6 attempt has gone `relay_dial_stagger` unanswered the dial starts the v4
+// address beside it, which answers. With the production timings that is
+// the stagger plus an ordinary dial, not the 8 s `relay_dial_timeout`.
+
+fn v6_relay_blackholed_costs_only_the_stagger() -> Result<(), String> {
+    let topo = dual_topology(NatKind::Open, NatKind::Open)?;
+    let wan = services::start_wan_dual(&topo.wan, relay::State::default)?;
+    let relay6 = wan.relay_addr6()?;
+
+    let mut opts =
+        LabPeerOpts::new(relay6, wan.stun_server()).with_relays([relay6, wan.relay_addr()]);
+    opts.enable_direct_upgrade = false;
+    let stagger = opts.timings.relay_dial_stagger;
+    let mut sharer = peers::start_sharer(&topo.sharer, &opts)?;
+    std::thread::sleep(relay_client::FAMILY_GAP * 2);
+
+    topo.client.run(&format!(
+        "ip6tables -A OUTPUT -d {WAN_SERVICES_IP6} -p udp --dport {RELAY_PORT} -j DROP"
+    ))?;
+    let dir = record_dir("blackhole", "client", &topo)?;
+    opts.record = Some(RecordConfig::in_dir(&dir));
+
+    let started = Instant::now();
+    let mut client = peers::start_client(&topo.client, sharer.url().clone(), &opts)?;
+    let took = started.elapsed();
+    let relay_peer = wait_relay_session(&mut sharer, &mut client)?;
+    if !relay_peer.is_ipv4() {
+        return fail(format!("expected the v4 relay address, got {relay_peer}"));
+    }
+    if took < stagger || took > stagger + Duration::from_secs(2) {
+        return fail(format!(
+            "connect took {took:?}: expected the {stagger:?} stagger on the v6 address and an ordinary dial"
+        ));
+    }
+
+    // The record says why: the v6 address never answered (from a global
+    // address the kernel had a route for) and was given up when the v4 one,
+    // tried beside it, won.
+    let rec = wait_record(&dir, "with a relay_dial that worked", a_dial_worked)?;
+    let dials: Vec<_> = rec
+        .steps_of(StepKind::RelayDial)
+        .map(|s| {
+            (
+                s.via.clone().unwrap_or_default(),
+                s.outcome,
+                s.reason,
+                s.answer_ms.is_some(),
+                s.route_src,
+            )
+        })
+        .collect();
+    let want = vec![
+        (
+            relay6.to_string(),
+            StepOutcome::Skipped,
+            Some(Reason::Cancelled),
+            false,
+            Some(RouteSource::Global),
+        ),
+        (
+            wan.relay_addr().to_string(),
+            StepOutcome::Ok,
+            None,
+            true,
+            Some(RouteSource::Global),
+        ),
+    ];
+    if dials != want {
+        return fail(format!("relay dials {dials:?}, expected {want:?}"));
+    }
+
+    client.stop();
+    sharer.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 12. v6_replies_lost_client_connects_over_v4
+//
+// The v6 path delivers the client's packets to the share, but nothing comes
+// back to the client over v6. The share is mid-handshake with the v6
+// attempt (on its one listener) when the v4 attempt arrives there; that one
+// has a first QUIC ID of its own, so the share takes it as a connection of
+// its own and the client connects over v4 a stagger in. The share
+// authenticates that attempt only.
+
+fn v6_replies_lost_client_connects_over_v4() -> Result<(), String> {
+    let topo = dual_topology(NatKind::Open, NatKind::Open)?;
+    let wan = services::start_wan_dual(&topo.wan, relay::State::default)?;
+    let relay6 = wan.relay_addr6()?;
+
+    let opts_for = |record: Option<RecordConfig>| {
+        let mut opts =
+            LabPeerOpts::new(relay6, wan.stun_server()).with_relays([relay6, wan.relay_addr()]);
+        opts.enable_direct_upgrade = false;
+        opts.record = record;
+        opts
+    };
+    let exit_dir = record_dir("replies-lost", "exit", &topo)?;
+    let share_opts = opts_for(Some(RecordConfig::in_dir(&exit_dir)));
+    let opts = opts_for(None);
+    let stagger = opts.timings.relay_dial_stagger;
+    let mut sharer = peers::start_sharer(&topo.sharer, &share_opts)?;
+    std::thread::sleep(relay_client::FAMILY_GAP * 2);
+
+    topo.client.run(&format!(
+        "ip6tables -A INPUT -s {WAN_SERVICES_IP6} -p udp --sport {RELAY_PORT} -j DROP"
+    ))?;
+    let started = Instant::now();
+    let mut client = peers::start_client(&topo.client, sharer.url().clone(), &opts)?;
+    let took = started.elapsed();
+    let relay_peer = wait_relay_session(&mut sharer, &mut client)?;
+    if !relay_peer.is_ipv4() {
+        return fail(format!("expected the v4 relay address, got {relay_peer}"));
+    }
+    if took < stagger || took > stagger + Duration::from_secs(2) {
+        return fail(format!(
+            "connect took {took:?}: expected the {stagger:?} stagger and an ordinary v4 dial"
+        ));
+    }
+    let stats = client.udp_echo(svc(ECHO_UDP_PORT), 5, 200, Duration::from_secs(30))?;
+    if stats.received != 5 {
+        return fail(format!(
+            "udp echo over the v4 session lost packets: {stats:?}"
+        ));
+    }
+    one_session_at_the_share(&exit_dir)?;
+
+    client.stop();
+    sharer.stop();
+    let _ = std::fs::remove_dir_all(&exit_dir);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 13. slow_share_on_both_families_authenticates_once
+//
+// Both families work, but the share is slow (a second each way from the
+// relay), slower than the stagger: so the dial starts the v4 address beside
+// the v6 one, and both handshakes reach the share and may both finish. Only
+// the first to finish is given the secret: the client connects in the
+// share's own time over v6, the share holds exactly one session and replaces
+// none, and the client never reconnects.
+
+fn slow_share_on_both_families_authenticates_once() -> Result<(), String> {
+    const ONE_WAY: Duration = Duration::from_millis(1000);
+    let topo = dual_topology(NatKind::Open, NatKind::Open)?;
+    let wan = services::start_wan_dual(&topo.wan, relay::State::default)?;
+    let delay = format!("delay {}ms", ONE_WAY.as_millis());
+    spora_lab::netem::netem(&topo.wan, &topo.wan_if_a, &delay)?;
+    spora_lab::netem::netem(&topo.sharer, "wan0", &delay)?;
+    let relay6 = wan.relay_addr6()?;
+
+    let opts_for = |record: Option<RecordConfig>| {
+        let mut opts =
+            LabPeerOpts::new(relay6, wan.stun_server()).with_relays([relay6, wan.relay_addr()]);
+        opts.enable_direct_upgrade = false;
+        opts.record = record;
+        opts
+    };
+    let exit_dir = record_dir("slow-dual", "exit", &topo)?;
+    let client_dir = record_dir("slow-dual", "client", &topo)?;
+    let share_opts = opts_for(Some(RecordConfig::in_dir(&exit_dir)));
+    let opts = opts_for(Some(RecordConfig::in_dir(&client_dir)));
+    let stagger = opts.timings.relay_dial_stagger;
+    let client_opts_timeout = opts.timings.relay_dial_timeout;
+    if 2 * ONE_WAY <= stagger {
+        return fail(format!(
+            "the share's round trip must be longer than the {stagger:?} stagger"
+        ));
+    }
+    let mut sharer = peers::start_sharer(&topo.sharer, &share_opts)?;
+    // Its REGISTERs take ONE_WAY to land, the v4 one FAMILY_GAP later.
+    std::thread::sleep(ONE_WAY * 3);
+
+    let started = Instant::now();
+    let mut client = peers::start_client(&topo.client, sharer.url().clone(), &opts)?;
+    let took = started.elapsed();
+    let relay_peer = wait_relay_session(&mut sharer, &mut client)?;
+    if !relay_peer.is_ipv6() {
+        return fail(format!("expected the v6 relay address, got {relay_peer}"));
+    }
+    // Two round trips, plus the relay's first packet to the sharer waiting
+    // for address resolution over the slow link: well within one attempt's
+    // timeout, which is what matters (a cut would have started over).
+    let bound = client_opts_timeout;
+    if took > bound {
+        return fail(format!(
+            "connect took {took:?}, more than one attempt's timeout ({bound:?})"
+        ));
+    }
+    // (No echo through it: the path's echo round trip, four seconds, is
+    // longer than the echo helper waits for a reply.)
+
+    let rec = wait_record(&client_dir, "with a relay_dial that worked", a_dial_worked)?;
+    let dials: Vec<_> = rec
+        .steps_of(StepKind::RelayDial)
+        .map(|s| (s.via.clone().unwrap_or_default(), s.outcome, s.reason))
+        .collect();
+    let want = vec![
+        (relay6.to_string(), StepOutcome::Ok, None),
+        (
+            wan.relay_addr().to_string(),
+            StepOutcome::Skipped,
+            Some(Reason::Cancelled),
+        ),
+    ];
+    if dials != want {
+        return fail(format!("relay dials {dials:?}, expected {want:?}"));
+    }
+
+    // Long enough for a second session to have shown up at the share, or
+    // the client to have reconnected, had the v4 attempt been authenticated.
+    std::thread::sleep(ONE_WAY * 4);
+    one_session_at_the_share(&exit_dir)?;
+    let rec = wait_record(&client_dir, "with a relay_dial that worked", a_dial_worked)?;
+    if rec.steps_of(StepKind::Reconnect).next().is_some() {
+        return fail("the client reconnected".into());
+    }
+
+    client.stop();
+    sharer.stop();
+    let _ = std::fs::remove_dir_all(&exit_dir);
+    let _ = std::fs::remove_dir_all(&client_dir);
     Ok(())
 }

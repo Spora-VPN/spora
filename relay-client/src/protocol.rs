@@ -87,6 +87,44 @@ pub type RoutingHash = [u8; ROUTING_HASH_LEN];
 pub type CertHash = [u8; CERT_HASH_LEN];
 pub type ShareId = [u8; SHARE_ID_LEN];
 
+/// How much of the routing hash a QUIC dial through a relay puts in its
+/// first Destination Connection ID; the rest of the ID's 20 bytes
+/// ([`ROUTING_TAIL_LEN`]) is random, new for every connection attempt. The
+/// relay routes a QUIC Initial by this prefix alone.
+///
+/// The share's QUIC stack looks a client's first packet up by that ID alone
+/// (not by its source) until the connection the ID belongs to has drained.
+/// With the whole routing hash as the ID, every dial to a share carried the
+/// same one, so an attempt that reached the share while an earlier one was
+/// still alive or draining there was handed to the earlier connection and
+/// dropped. Through a relay every attempt arrives on the share's one listener
+/// socket, whichever relay or address family it came by. A random tail gives
+/// each attempt an ID of its own. A client that sends the whole hash (one
+/// built before the tail) still matches: its first 16 bytes are the prefix.
+pub const ROUTING_PREFIX_LEN: usize = 16;
+/// The random part of a relay dial's first QUIC Destination Connection ID.
+pub const ROUTING_TAIL_LEN: usize = ROUTING_HASH_LEN - ROUTING_PREFIX_LEN;
+
+pub type RoutingPrefix = [u8; ROUTING_PREFIX_LEN];
+
+/// The part of a routing hash a relay routes QUIC Initials by.
+pub fn routing_prefix(routing_hash: &RoutingHash) -> RoutingPrefix {
+    let mut p = [0u8; ROUTING_PREFIX_LEN];
+    p.copy_from_slice(&routing_hash[..ROUTING_PREFIX_LEN]);
+    p
+}
+
+/// The first Destination Connection ID of a QUIC dial through a relay: the
+/// routing prefix, then `tail` (random, one per attempt).
+pub fn relay_initial_dcid(
+    routing_hash: &RoutingHash,
+    tail: [u8; ROUTING_TAIL_LEN],
+) -> [u8; ROUTING_HASH_LEN] {
+    let mut id = *routing_hash;
+    id[ROUTING_PREFIX_LEN..].copy_from_slice(&tail);
+    id
+}
+
 /// Width of the registration timestamp (milliseconds since the Unix epoch).
 const TIMESTAMP_LEN: usize = 8;
 
@@ -432,6 +470,19 @@ mod tests {
     fn signer() -> RegisterSigner {
         let (cert, key) = test_cert();
         RegisterSigner::new(&cert, &key, [7u8; SHARE_ID_LEN]).unwrap()
+    }
+
+    #[test]
+    fn a_relay_initial_dcid_is_the_prefix_and_the_tail() {
+        let rh: RoutingHash = core::array::from_fn(|i| i as u8);
+        let a = relay_initial_dcid(&rh, [0xa1, 0xa2, 0xa3, 0xa4]);
+        let b = relay_initial_dcid(&rh, [0xb1, 0xb2, 0xb3, 0xb4]);
+        assert_eq!(a.len(), ROUTING_HASH_LEN);
+        assert_eq!(a[..ROUTING_PREFIX_LEN], routing_prefix(&rh));
+        assert_eq!(b[..ROUTING_PREFIX_LEN], rh[..ROUTING_PREFIX_LEN]);
+        assert_eq!(a[ROUTING_PREFIX_LEN..], [0xa1, 0xa2, 0xa3, 0xa4]);
+        // Two attempts of one client differ in their first ID.
+        assert_ne!(a, b);
     }
 
     fn body(pkt: &[u8]) -> &[u8] {

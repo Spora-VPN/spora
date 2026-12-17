@@ -2,8 +2,9 @@
 //!
 //! A acts as a QUIC server bound to a local UDP socket; B acts as a QUIC
 //! client. When B dials A through the relay, B's first Initial packet
-//! carries `DCID = routing_hash` (set via `ClientConfig::initial_dst_cid_provider`)
-//! so the dumb forwarder can match B to a registered A.
+//! carries a DCID made of the routing hash's first 16 bytes and 4 random ones
+//! (set via `ClientConfig::initial_dst_cid_provider`), so the dumb forwarder
+//! can match B to a registered A and every attempt still has an ID of its own.
 //!
 //! Cert pinning uses [`CertHashVerifier`] on B's side. After the QUIC
 //! handshake completes, B opens a bidi stream and sends the 16-byte
@@ -190,8 +191,10 @@ pub async fn authenticate_incoming(
 // ---------- Client (B) ----------
 
 /// Build a quinn client `Endpoint` for B, bound to `socket`. The
-/// `ClientConfig` pins certs to `cert_hash` and overrides the initial DCID to
-/// `routing_hash` so the dumb relay can route the first Initial.
+/// `ClientConfig` pins certs to `cert_hash` and overrides the initial DCID
+/// (the routing prefix of `routing_hash` and a random tail, see
+/// [`relay_client::protocol::relay_initial_dcid`]) so the dumb relay can
+/// route the first Initial.
 pub fn client_endpoint(
     socket: std::net::UdpSocket,
     cert_hash: CertHash,
@@ -202,13 +205,14 @@ pub fn client_endpoint(
 }
 
 /// [`client_endpoint`] with the initial-DCID override selectable. The
-/// routing-key DCID exists ONLY so a dumb relay can route the first Initial;
-/// on a relay-less (`Direct`) dial it buys nothing and actively hurts: every
-/// client shares the same DCID, so while any previous connection is alive or
-/// draining on the sharer's endpoint, quinn routes a new client's Initials
-/// into it and they are swallowed without a response. `rk_initial_dcid:
-/// false` keeps quinn's random DCIDs (cert pinning is unaffected — that runs
-/// on `cert_hash` regardless).
+/// routing-prefix DCID exists ONLY so a dumb relay can route the first
+/// Initial; a relay-less (`Direct`) dial has no use for it, and
+/// `rk_initial_dcid: false` keeps quinn's random DCIDs (cert pinning is
+/// unaffected — that runs on `cert_hash` regardless). Either way the ID is
+/// new for every connection: the sharer's quinn looks a first packet up by
+/// its DCID alone until the connection it belongs to has drained, so an
+/// attempt reusing an earlier one's ID would be handed to that connection
+/// and dropped.
 pub fn client_endpoint_with_dcid(
     socket: std::net::UdpSocket,
     cert_hash: CertHash,
@@ -238,9 +242,10 @@ pub fn client_endpoint_with_dcid(
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_crypto));
     client_config.transport_config(Arc::new(build_transport_config(timings.quic_idle_timeout)));
     if rk_initial_dcid {
-        let rk_bytes = routing_hash.to_vec();
-        client_config
-            .initial_dst_cid_provider(Arc::new(move || quinn::ConnectionId::new(&rk_bytes)));
+        client_config.initial_dst_cid_provider(Arc::new(move || {
+            let id = relay_client::protocol::relay_initial_dcid(&routing_hash, rand::random());
+            quinn::ConnectionId::new(&id)
+        }));
     }
 
     let runtime = quinn::default_runtime()
@@ -261,24 +266,67 @@ pub async fn client_connect(
     secret: &[u8; SECRET_LEN],
     expect_ack: bool,
 ) -> Result<E2eSession, Fault> {
-    let connecting = endpoint
-        .connect(peer_addr, SERVER_NAME)
-        .map_err(|e| Fault::from_quinn_connect(&e).context("QUIC connect setup"))?;
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+    let connecting = client_start(endpoint, peer_addr)?;
+    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, client_handshake(connecting, || {}))
         .await
         .map_err(|_| {
             Fault::new(
                 Reason::HandshakeTimeout,
                 format!("QUIC client handshake timed out after {HANDSHAKE_TIMEOUT:?}"),
             )
-        })?
+        })??;
+    client_authenticate(conn, secret, expect_ack).await
+}
+
+/// The first part of [`client_connect`]: send the first Initial to
+/// `peer_addr`. Nothing secret goes out until [`client_authenticate`].
+///
+/// A dial split this way can watch several handshakes at once and present
+/// the secret on one of them only. That matters because a share serves one
+/// session, the newest authenticated one replacing the one before: a client
+/// must never have it authenticate two attempts. An attempt that is dropped
+/// before [`client_authenticate`] closes its connection, unauthenticated.
+pub(crate) fn client_start(
+    endpoint: &quinn::Endpoint,
+    peer_addr: SocketAddr,
+) -> Result<quinn::Connecting, Fault> {
+    endpoint
+        .connect(peer_addr, SERVER_NAME)
+        .map_err(|e| Fault::from_quinn_connect(&e).context("QUIC connect setup"))
+}
+
+/// The handshake of a connection [`client_start`] began, with no deadline
+/// of its own. `on_answer` runs once the far end's first flight has been
+/// read (its ServerHello and EncryptedExtensions: the first sign that
+/// anything answered at all), which on a clean path is a round trip in and
+/// about when the handshake completes.
+pub(crate) async fn client_handshake(
+    mut connecting: quinn::Connecting,
+    on_answer: impl FnOnce(),
+) -> Result<Connection, Fault> {
+    connecting
+        .handshake_data()
+        .await
+        .map_err(|e| Fault::from_quinn_handshake(&e).context("QUIC handshake"))?;
+    on_answer();
+    let conn = connecting
+        .await
         .map_err(|e| Fault::from_quinn_handshake(&e).context("QUIC handshake"))?;
     debug!(
-        "e2e client: handshake via {} complete (remote={})",
-        peer_addr,
+        "e2e client: handshake complete (remote={})",
         conn.remote_address()
     );
+    Ok(conn)
+}
 
+/// The last part of [`client_connect`]: present the secret on a connection
+/// whose handshake is complete and, with `expect_ack`, wait for the share to
+/// accept it. Closes the connection when that fails.
+pub(crate) async fn client_authenticate(
+    conn: Connection,
+    secret: &[u8; SECRET_LEN],
+    expect_ack: bool,
+) -> Result<E2eSession, Fault> {
     let auth = tokio::time::timeout(AUTH_TIMEOUT, async {
         let (mut send, mut recv) = conn
             .open_bi()

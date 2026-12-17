@@ -10,9 +10,11 @@
 //!     [`authz::Authorizer`] about the token, and stores
 //!     `routing_hash -> A's UDP addr`, one per address family (see
 //!     [`Registration`]). It holds no secret — it only verifies.
-//!   - B (client) sends a QUIC Initial with DCID = the routing hash. The
-//!     relay reads the DCID out of the long header, looks up A's addr,
-//!     installs a bidirectional flow `(B_addr <-> A_addr)`, and forwards.
+//!   - B (client) sends a QUIC Initial whose 20-byte DCID starts with the
+//!     routing hash's first 16 bytes (the rest is random, one per attempt;
+//!     see `relay_client::protocol::ROUTING_PREFIX_LEN`). The relay reads the
+//!     DCID out of the long header, looks A up by that prefix, installs a
+//!     bidirectional flow `(B_addr <-> A_addr)`, and forwards.
 //!   - Subsequent packets (long or short header) from either flow endpoint
 //!     are forwarded by source-address lookup. The authorizer is consulted at
 //!     registration only, never on the forwarding path: a registration
@@ -32,7 +34,10 @@ use std::time::{Duration, Instant, SystemTime};
 use log::{debug, info, warn};
 use tokio::net::UdpSocket;
 
-use relay_client::protocol::{self, CertHash, Classified, ROUTING_HASH_LEN, RegisterKind, hex};
+use relay_client::protocol::{
+    self, CertHash, Classified, ROUTING_HASH_LEN, ROUTING_PREFIX_LEN, RegisterKind, RoutingPrefix,
+    hex, routing_prefix,
+};
 
 pub mod authz;
 pub mod server;
@@ -217,6 +222,12 @@ pub struct State {
     /// captured registration replayed (e.g. from another source) is rejected
     /// while the genuine sharer keeps refreshing.
     registrations: HashMap<(RoutingHash, RegisterKind), Registration>,
+    /// The QUIC registrations by their routing prefix: a QUIC Initial
+    /// carries only the prefix of the routing hash (its DCID's random tail
+    /// differs per attempt), so it finds its registration through here.
+    /// Kept in step with `registrations` (an entry whose registration is
+    /// gone is ignored, and dropped at the next sweep).
+    quic_prefixes: HashMap<RoutingPrefix, RoutingHash>,
     flows: HashMap<SocketAddr, Flow>,
     registration_timeout: Duration,
     flow_timeout: Duration,
@@ -275,6 +286,7 @@ impl State {
     ) -> State {
         State {
             registrations: HashMap::new(),
+            quic_prefixes: HashMap::new(),
             flows: HashMap::new(),
             registration_timeout,
             flow_timeout,
@@ -343,9 +355,14 @@ impl State {
         if let Classified::QuicLongHeader { dcid } = classified
             && dcid.len() == ROUTING_HASH_LEN
         {
-            let mut rk: RoutingHash = [0u8; ROUTING_HASH_LEN];
-            rk.copy_from_slice(dcid);
-            if self.registrations.contains_key(&(rk, RegisterKind::Quic)) {
+            // By the prefix: the rest of the DCID is the attempt's own
+            // random tail (or, from a client built before the tail, the
+            // rest of the routing hash).
+            let mut prefix: RoutingPrefix = [0u8; ROUTING_PREFIX_LEN];
+            prefix.copy_from_slice(&dcid[..ROUTING_PREFIX_LEN]);
+            if let Some(&rk) = self.quic_prefixes.get(&prefix)
+                && self.registrations.contains_key(&(rk, RegisterKind::Quic))
+            {
                 matched = Some((rk, RegisterKind::Quic));
             }
         }
@@ -366,6 +383,9 @@ impl State {
             // that blocks its one-flow slot until the flow itself times out.
             if !reg.expire(now, self.registration_timeout) {
                 self.registrations.remove(&key);
+                if key.1 == RegisterKind::Quic {
+                    self.quic_prefixes.remove(&routing_prefix(&rk));
+                }
                 debug!(
                     "ignoring expired registration rh {} for client {}",
                     hex(&rk[..4]),
@@ -544,6 +564,9 @@ impl State {
                 let fam = if is_v4(&src) { entry.v4 } else { entry.v6 };
                 let is_new = fam.is_none();
                 entry.refresh(src, reg.timestamp_millis, now);
+                if kind == RegisterKind::Quic {
+                    self.quic_prefixes.insert(routing_prefix(&rk), rk);
+                }
                 if is_new {
                     info!("REGISTER {kind:?} rh {} from {}", hex(&rk[..4]), src);
                 } else {
@@ -566,6 +589,9 @@ impl State {
         let flow_timeout = self.flow_timeout;
         self.registrations
             .retain(|_, r| r.expire(now, registration_timeout));
+        let registrations = &self.registrations;
+        self.quic_prefixes
+            .retain(|_, rk| registrations.contains_key(&(*rk, RegisterKind::Quic)));
         // Close the session log entry for each expired flow before dropping it.
         // The shared `SessionState` makes the close idempotent, so the flow's
         // two entries (which may expire in different sweeps) emit exactly one
@@ -862,6 +888,62 @@ mod tests {
         let pkt = short_header();
         assert_eq!(s.handle_packet(a_addr, &pkt, now), Action::Forward(b_addr));
         assert_eq!(s.handle_packet(b_addr, &pkt, now), Action::Forward(a_addr));
+    }
+
+    #[test]
+    fn an_initial_is_routed_by_the_prefix_of_the_routing_hash() {
+        let mut s = State::default();
+        let now = Instant::now();
+        let a_addr = addr("10.0.0.1:1111");
+        let mut a = registrar();
+        s.handle_packet(a_addr, &a.next_register_packet(), now);
+        let key = a.routing_key();
+
+        // Two attempts, each with a random tail of its own.
+        for (i, tail) in [[1, 2, 3, 4], [9, 9, 9, 9]].into_iter().enumerate() {
+            let dcid = protocol::relay_initial_dcid(&key, tail);
+            let client = addr(&format!("10.0.1.{}:2222", i + 1));
+            assert_eq!(
+                s.handle_packet(client, &initial_with_dcid(&dcid), now),
+                Action::Forward(a_addr),
+                "tail {tail:?}"
+            );
+            // Let the next attempt in: this one never heard back.
+            s.flows.clear();
+        }
+
+        // Another prefix with this tail is someone else's.
+        let mut other = key;
+        other[0] ^= 1;
+        assert_eq!(
+            s.handle_packet(addr("10.0.2.1:2222"), &initial_with_dcid(&other), now),
+            Action::Drop
+        );
+        // A prefix alone is not a 20-byte DCID.
+        assert_eq!(
+            s.handle_packet(
+                addr("10.0.2.2:2222"),
+                &initial_with_dcid(&key[..ROUTING_PREFIX_LEN]),
+                now
+            ),
+            Action::Drop
+        );
+    }
+
+    #[test]
+    fn an_expired_registration_takes_its_prefix_with_it() {
+        let mut s = State::with_timeouts(
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+        let t0 = Instant::now();
+        let mut a = registrar();
+        s.handle_packet(addr("10.0.0.1:1111"), &a.next_register_packet(), t0);
+        assert_eq!(s.quic_prefixes.len(), 1);
+        s.sweep(t0 + Duration::from_secs(11));
+        assert_eq!(s.registration_count(), 0);
+        assert!(s.quic_prefixes.is_empty());
     }
 
     // A dual-stack socket's view of a sharer and clients: v4 peers v4-mapped.

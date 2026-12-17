@@ -39,6 +39,16 @@ something answered but the session never completed. If the sharer
 advertises a TCP carrier, the client falls back to it automatically;
 otherwise ask the sharer to add one.
 
+**A `relay_dial` step `skipped` (`cancelled`) in a run that connected.**
+The share's link may name a relay by more than one address (IPv6 and
+IPv4, or several relays). When one has not answered within a second and a
+half, the client tries the next beside it and keeps whichever the share
+answers first; the others are dropped and recorded as skipped. One
+without `answered at` never answered: a path to that address that drops
+everything (often IPv6, on a network where it is broken), or a relay that
+does not carry this share. It cost the connection that second and a half,
+and later reconnects in the same run try that address last.
+
 **Connected, but the `punch` steps failed.** The session worked but stayed
 on the relay: the record ends `closed_locally` (or `closed_by_peer`), the
 `punch` steps show `punch_timeout` or similar, and there is no

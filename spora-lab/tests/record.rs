@@ -21,6 +21,12 @@
 //! - `a_redial_tries_a_silent_relay_last`: a relay that timed out while the
 //!   next one worked is tried after it on the redial, instead of costing the
 //!   timeout again.
+//! - `a_slow_share_keeps_its_first_attempt`: a share whose path is slower
+//!   than the dial's stagger is reached by the attempt that started first,
+//!   in its own time, and the share authenticates that one attempt only.
+//! - `an_offline_share_fails_within_the_stagger_and_one_timeout`: nothing
+//!   answers anywhere; the attempts overlap, so the dial gives up one
+//!   stagger after the first attempt's timeout, and the record shows each.
 //!
 //! Records are written from the peers' own (namespaced) threads into a
 //! per-scenario temp directory; /tmp is shared with the suite process, so the
@@ -46,6 +52,8 @@ fn main() {
             a_direct_upgrade_is_recorded,
             a_redial_resolves_the_relays_again,
             a_redial_tries_a_silent_relay_last,
+            a_slow_share_keeps_its_first_attempt,
+            an_offline_share_fails_within_the_stagger_and_one_timeout,
         ],
     );
     std::process::exit(if ok { 0 } else { 1 });
@@ -345,6 +353,12 @@ fn a_relay_that_never_answers_is_recorded_as_such() -> Result<(), String> {
     if close.outcome != Outcome::NeverConnected {
         return Err(format!("expected never_connected, got {}", close.outcome));
     }
+    if !close.reason.is_some_and(|r| expected.contains(&r)) {
+        return Err(format!(
+            "expected the close to give the dial's timeout, got {:?}",
+            close.reason
+        ));
+    }
     // Silence must not be mistakable for success.
     if has(&rec, StepKind::SessionUp, StepOutcome::Ok) {
         return Err("a black-holed dial recorded a session coming up".into());
@@ -502,8 +516,9 @@ fn a_redial_resolves_the_relays_again() -> Result<(), String> {
 
 /// A share whose first relay never answers: down, blocked, or one the sharer
 /// cannot reach (it holds no registration and drops the Initial; from the
-/// client all three are silence). The first dial waits out that relay's
-/// timeout before the second works; a redial in the same run must go to the
+/// client all three are silence). The first dial waits out the stagger on
+/// that relay before the second, tried beside it, works (the silent one is
+/// given up then, still unanswered); a redial in the same run must go to the
 /// second straight away. The record says which relays each cycle dialled, in
 /// order, so this needs no timing.
 fn a_redial_tries_a_silent_relay_last() -> Result<(), String> {
@@ -574,11 +589,11 @@ fn a_redial_tries_a_silent_relay_last() -> Result<(), String> {
     };
     let (silent, working) = (silent.to_string(), wan.relay_addr().to_string());
     // The setup is what it claims: the first dial went through the silent
-    // relay first and the second one worked.
+    // relay first and the second one worked, the silent one still under way.
     let first = dials(0);
     if first
         != [
-            (silent.clone(), StepOutcome::Failed),
+            (silent.clone(), StepOutcome::Skipped),
             (working.clone(), StepOutcome::Ok),
         ]
     {
@@ -599,5 +614,191 @@ fn a_redial_tries_a_silent_relay_last() -> Result<(), String> {
 
     client.stop();
     sharer.stop();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 6. a slow share keeps its first attempt
+
+/// One relay, and a share whose path to it is slow: a second each way, so
+/// the share's first answer reaches the client well after the dial's
+/// stagger. The attempt must not be given up for that: it connects in the
+/// share's own time (two round trips: the handshake, then the secret), and
+/// its step says when the share first answered. And the share must
+/// authenticate exactly one attempt, so no session of the client's ever
+/// replaces another.
+fn a_slow_share_keeps_its_first_attempt() -> Result<(), String> {
+    let topo = Topology::build(&TopologySpec::new(NatKind::Open, NatKind::Open))?;
+    let wan = services::start_wan(&topo.wan, relay::State::default)?;
+    const ONE_WAY: Duration = Duration::from_millis(1000);
+    let delay = format!("delay {}ms", ONE_WAY.as_millis());
+    spora_lab::netem::netem(&topo.wan, &topo.wan_if_a, &delay)?;
+    spora_lab::netem::netem(&topo.sharer, "wan0", &delay)?;
+
+    let client_dir = fresh_dir("slow-share", "client")?;
+    let exit_dir = fresh_dir("slow-share", "exit")?;
+    let mut share_opts = LabPeerOpts::new(wan.relay_addr(), wan.stun_server());
+    share_opts.enable_direct_upgrade = false;
+    share_opts.record = Some(record_config(&exit_dir));
+    let mut client_opts = LabPeerOpts::new(wan.relay_addr(), wan.stun_server());
+    client_opts.enable_direct_upgrade = false;
+    client_opts.record = Some(record_config(&client_dir));
+    let stagger = client_opts.timings.relay_dial_stagger;
+    let client_opts_timeout = client_opts.timings.relay_dial_timeout;
+    if 2 * ONE_WAY <= stagger {
+        return Err(format!(
+            "the share's round trip must be longer than the {stagger:?} stagger"
+        ));
+    }
+
+    let mut sharer = peers::start_sharer(&topo.sharer, &share_opts)?;
+    // Its first REGISTER takes ONE_WAY to land.
+    std::thread::sleep(ONE_WAY * 2);
+    let started = Instant::now();
+    let client = peers::start_client(&topo.client, sharer.url().clone(), &client_opts)?;
+    let took = started.elapsed();
+    sharer.wait_event(
+        |e| matches!(e, TunnelEvent::RelaySessionEstablished { .. }),
+        SESSION_TIMEOUT,
+    )?;
+    // Two round trips, plus the relay's first packet to the sharer waiting
+    // for address resolution over the slow link: well within one attempt's
+    // timeout, which is what matters (a cut would have started over).
+    let bound = client_opts_timeout;
+    if took > bound {
+        return Err(format!(
+            "connect took {took:?}, more than one attempt's timeout ({bound:?})"
+        ));
+    }
+    // (No echo through it: the path's echo round trip, four seconds, is
+    // longer than the echo helper waits for a reply.)
+
+    let client_rec = wait_for_record(&client_dir, "for a client session", |r| {
+        has(r, StepKind::SessionUp, StepOutcome::Ok)
+    })?;
+    let dials: Vec<_> = client_rec
+        .steps_of(StepKind::RelayDial)
+        .map(|s| (s.outcome, s.reason, s.answer_ms))
+        .collect();
+    let answered_in_a_round_trip = match dials.as_slice() {
+        [(StepOutcome::Ok, None, Some(ms))] => {
+            let rtt = (2 * ONE_WAY).as_millis() as u64;
+            (rtt.saturating_sub(100)..2 * rtt).contains(ms)
+        }
+        _ => false,
+    };
+    if !answered_in_a_round_trip {
+        return Err(format!(
+            "relay dials {dials:?}, expected one, answered after a round trip or so ({})",
+            summarize(&client_rec)
+        ));
+    }
+
+    // Long enough for a second session to have shown up at the share, had
+    // another attempt been authenticated after all.
+    std::thread::sleep(ONE_WAY * 4);
+    one_session_at_the_share(&exit_dir)?;
+
+    client.stop();
+    sharer.stop();
+    Ok(())
+}
+
+/// The share's record holds exactly one authenticated attempt and session,
+/// and no session of it was replaced by another.
+fn one_session_at_the_share(exit_dir: &std::path::Path) -> Result<(), String> {
+    let exit_rec = wait_for_record(exit_dir, "for the exit's session", |r| {
+        has(r, StepKind::SessionUp, StepOutcome::Ok)
+    })?;
+    let sessions = exit_rec.steps_of(StepKind::SessionUp).count();
+    let accepted = exit_rec
+        .steps_of(StepKind::Accept)
+        .filter(|s| s.outcome == StepOutcome::Ok)
+        .count();
+    if sessions != 1 || accepted != 1 {
+        return Err(format!(
+            "the share authenticated {accepted} attempt(s) into {sessions} session(s), expected one ({})",
+            summarize(&exit_rec)
+        ));
+    }
+    if exit_rec
+        .steps_of(StepKind::SessionEnd)
+        .any(|s| s.reason == Some(Reason::Replaced))
+    {
+        return Err(format!(
+            "a session at the share was replaced ({})",
+            summarize(&exit_rec)
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 7. an offline share fails within the stagger and one timeout
+
+/// A share that is not running behind either of its two endpoints (one
+/// relay holding no registration of it, one address where nothing listens):
+/// silence everywhere. The second attempt starts a stagger after the first
+/// and each runs to its timeout, so the dial gives up a stagger after one
+/// timeout, and no later; the record shows both attempts, neither answered.
+fn an_offline_share_fails_within_the_stagger_and_one_timeout() -> Result<(), String> {
+    let topo = Topology::build(&TopologySpec::new(
+        NatKind::PortRestricted,
+        NatKind::PortRestricted,
+    ))?;
+    let wan = services::start_wan(&topo.wan, relay::State::default)?;
+    let mut nothing = wan.relay_addr();
+    nothing.set_port(nothing.port().wrapping_add(1));
+
+    let client_dir = fresh_dir("offline-share", "client")?;
+    let mut opts = LabPeerOpts::new(wan.relay_addr(), wan.stun_server())
+        .with_relays([wan.relay_addr(), nothing]);
+    opts.enable_direct_upgrade = false;
+    opts.timings.relay_dial_timeout = Duration::from_secs(3);
+    opts.record = Some(record_config(&client_dir));
+    let (stagger, full) = (
+        opts.timings.relay_dial_stagger,
+        opts.timings.relay_dial_timeout,
+    );
+    // A share nobody serves: never started, so never registered.
+    let (_, share) = opts.sharer_identity();
+    let url = share.url();
+
+    let started = Instant::now();
+    match peers::start_client(&topo.client, url, &opts) {
+        Ok(client) => {
+            client.stop();
+            return Err("connect() succeeded to a share nobody serves".into());
+        }
+        Err(e) => log::info!("record: connect failed as expected: {e}"),
+    }
+    let took = started.elapsed();
+    let bound = stagger + full;
+    if took < bound - Duration::from_millis(200) || took > bound + Duration::from_secs(2) {
+        return Err(format!(
+            "gave up after {took:?}; expected a stagger and one full dial, {bound:?}"
+        ));
+    }
+
+    let rec = wait_for_record(&client_dir, "for the failed dial", |r| r.close.is_some())?;
+    let dials: Vec<_> = rec
+        .steps_of(StepKind::RelayDial)
+        .map(|s| (s.via.clone().unwrap_or_default(), s.reason, s.answer_ms))
+        .collect();
+    let (relay, nothing) = (wan.relay_addr().to_string(), nothing.to_string());
+    let want = vec![
+        (relay, Some(Reason::ConnectTimeout), None),
+        (nothing, Some(Reason::ConnectTimeout), None),
+    ];
+    if dials != want {
+        return Err(format!("relay dials {dials:?}, expected {want:?}"));
+    }
+    let close = rec.close.as_ref().expect("closed");
+    if close.outcome != Outcome::NeverConnected || close.reason != Some(Reason::ConnectTimeout) {
+        return Err(format!(
+            "expected never_connected for connect_timeout, got {} for {:?}",
+            close.outcome, close.reason
+        ));
+    }
     Ok(())
 }

@@ -653,6 +653,9 @@ pub fn stop_share(handle: i32) -> Result<(), TunnelError> {
 #[derive(Debug, uniffi::Error)]
 pub enum ConnectError {
     InvalidUrl,
+    /// The call's [`ConnectCanceller`] was cancelled before the dial
+    /// finished.
+    Cancelled,
     Generic(String),
 }
 
@@ -660,7 +663,74 @@ impl std::fmt::Display for ConnectError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             ConnectError::Generic(s) => s.fmt(f),
+            ConnectError::Cancelled => "cancelled while connecting".fmt(f),
             InvalidUrl => "Invalid URL".fmt(f),
+        }
+    }
+}
+
+/// Stops one [`connect`] or [`connect_utun`] call while it dials.
+///
+/// Both block through the whole relay dial, which takes seconds when a
+/// relay address answers nothing. An app whose user stops during that time
+/// makes one of these, passes it to the call, and calls [`cancel`] from
+/// another thread: the dial stops where it is (its QUIC handshake closed,
+/// the share's secret never sent if it had not been yet, the record closed
+/// `never_connected`), and the call returns [`ConnectError::Cancelled`].
+/// A dial left to finish would still authenticate to the share, which
+/// serves one session at a time and takes the newest, so it would knock off
+/// whatever connection the user had made since.
+///
+/// A cancel that comes once the call has returned a handle does nothing:
+/// that tunnel is the caller's to [`disconnect`], so a caller that stops
+/// while a connect is in flight cancels it AND still checks what the call
+/// returns. One canceller per call; once cancelled it stays cancelled.
+///
+/// [`cancel`]: ConnectCanceller::cancel
+#[derive(Debug, Default, uniffi::Object)]
+pub struct ConnectCanceller {
+    token: CancellationToken,
+}
+
+#[uniffi::export]
+impl ConnectCanceller {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Stop the dial of the call this was passed to, now or as soon as the
+    /// call begins. Cheap, never blocks, callable from any thread, any
+    /// number of times.
+    pub fn cancel(&self) {
+        self.token.cancel();
+    }
+
+    /// Whether [`cancel`](Self::cancel) was called.
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+}
+
+/// Run `spora_core::connect` on the runtime until it finishes or
+/// `canceller` is cancelled. A cancelled dial's future is dropped where it
+/// stands, with everything it opened: the record it started closes
+/// `never_connected`, its unfinished steps `abandoned`. It has spawned
+/// nothing yet that outlives it: the session's tasks start only once a
+/// relay-via session is up, and `connect` returns from there without
+/// waiting again.
+fn dial(
+    url: Url,
+    config: &spora_core::Config,
+    canceller: Option<Arc<ConnectCanceller>>,
+) -> Result<spora_core::ConnectResult, ConnectError> {
+    let stop = canceller.map(|c| c.token.clone()).unwrap_or_default();
+    let dialed = RUNTIME.block_on(stop.run_until_cancelled(spora_core::connect(url, config)));
+    match dialed {
+        Some(result) => result.map_err(ConnectError::Generic),
+        None => {
+            info!("FFI connect: cancelled while dialing");
+            Err(ConnectError::Cancelled)
         }
     }
 }
@@ -686,15 +756,24 @@ impl std::fmt::Display for TunnelError {
 /// Android can call `VpnService.protect()` to bypass VPN routing.
 /// Use `disconnect` to tear down the tunnel.
 ///
+/// `tun_fd` is Rust's from the moment this returns a handle: the tunnel
+/// closes it when it ends ([`disconnect`]). Until then it is only borrowed,
+/// and never read, written or closed: on any error, [`ConnectError::Cancelled`]
+/// included, it is still the caller's to close. So a caller must not close
+/// it while this call is in flight, nor keep owning it once a handle came
+/// back.
+///
 /// `record_dir` turns on the connection record for this run, as for
-/// [`share`].
-#[uniffi::export(default(record_dir = None))]
+/// [`share`]. `canceller` stops the dial from another thread (see
+/// [`ConnectCanceller`]).
+#[uniffi::export(default(record_dir = None, canceller = None))]
 pub fn connect(
     url: String,
     tun_fd: RawFd,
     protector: Box<dyn SocketProtectorCallback>,
     mtu_callback: Option<Box<dyn MtuCallback>>,
     record_dir: Option<String>,
+    canceller: Option<Arc<ConnectCanceller>>,
 ) -> Result<i32, ConnectError> {
     info!("FFI connect() called with tun_fd={}", tun_fd);
 
@@ -719,11 +798,7 @@ pub fn connect(
         ..spora_core::Config::default()
     };
 
-    let result = RUNTIME.block_on(async {
-        spora_core::connect(url, &config)
-            .await
-            .map_err(ConnectError::Generic)
-    })?;
+    let result = dial(url, &config, canceller)?;
 
     let cancel = result.cancel;
     let keepalive_knob = result.keepalive_knob;
@@ -767,11 +842,15 @@ pub fn connect(
 /// Blocks until the relay session is established, then spawns the tunnel loop
 /// and returns a handle. The `tun_fd` ownership is transferred to Rust, which
 /// closes it when the tunnel ends (the caller must hand over a `dup()` of the
-/// provider's utun fd and not use it afterward).
+/// provider's utun fd and not use it afterward). As with [`connect`], the
+/// transfer happens only when a handle comes back: on any error,
+/// [`ConnectError::Cancelled`] included, Rust has neither closed nor kept
+/// the descriptor, and the caller closes it.
 ///
 /// `record_dir` turns on the connection record for this run, as for
-/// [`share`].
-#[uniffi::export(default(record_dir = None))]
+/// [`share`]. `canceller` stops the dial from another thread (see
+/// [`ConnectCanceller`]).
+#[uniffi::export(default(record_dir = None, canceller = None))]
 pub fn connect_utun(
     url: String,
     tun_fd: RawFd,
@@ -779,6 +858,7 @@ pub fn connect_utun(
     mtu_callback: Option<Box<dyn MtuCallback>>,
     event_callback: Option<Box<dyn EventCallback>>,
     record_dir: Option<String>,
+    canceller: Option<Arc<ConnectCanceller>>,
 ) -> Result<i32, ConnectError> {
     info!("FFI connect_utun() called with tun_fd={}", tun_fd);
 
@@ -809,11 +889,7 @@ pub fn connect_utun(
         ..spora_core::Config::default()
     };
 
-    let result = RUNTIME.block_on(async {
-        spora_core::connect(url, &config)
-            .await
-            .map_err(ConnectError::Generic)
-    })?;
+    let result = dial(url, &config, canceller)?;
 
     let cancel = result.cancel;
     let keepalive_knob = result.keepalive_knob;
@@ -1086,24 +1162,12 @@ mod tests {
             Box::new(NoProtector),
             None,
             Some(dir.path().to_string_lossy().into_owned()),
+            None,
         );
         assert!(matches!(result, Err(ConnectError::Generic(_))));
         hang_up.join().unwrap();
 
-        // the record is written on its own thread
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let record = loop {
-            let closed = Record::read_dir(dir.path())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, r)| r)
-                .find(|r| r.close.is_some());
-            if let Some(r) = closed {
-                break r;
-            }
-            assert!(Instant::now() < deadline, "no closed record");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let record = closed_record(dir.path());
         let wifi = NetworkState {
             kind: Kind::Wifi,
             validated: Some(false),
@@ -1115,6 +1179,122 @@ mod tests {
         assert_eq!(record.open.network, Some(wifi));
         assert_eq!(network_steps(&record), vec![none]);
         assert_eq!(record.close.unwrap().outcome, Outcome::NeverConnected);
+    }
+
+    /// The first record in `dir` that has closed (records are written on
+    /// their own thread).
+    fn closed_record(dir: &std::path::Path) -> Record {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let closed = Record::read_dir(dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, r)| r)
+                .find(|r| r.close.is_some());
+            if let Some(r) = closed {
+                return r;
+            }
+            assert!(Instant::now() < deadline, "no closed record");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A link whose one relay is a UDP socket on loopback that never
+    /// answers (it is never read, so no ICMP refusal either): its dial runs
+    /// for the whole of `relay_dial_timeout`. The socket goes with the
+    /// returned guard.
+    fn silent_relay_url() -> (String, std::net::UdpSocket) {
+        let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = relay.local_addr().unwrap().port();
+        // The version byte and any 44 bytes make a token.
+        let url = format!(
+            "https://example.invalid/s/AQ{}?r=127.0.0.1:{port}",
+            "A".repeat(58)
+        );
+        (url, relay)
+    }
+
+    /// Stop pressed while the relay dial is still running: the call returns
+    /// at once, says it was cancelled, and leaves the tunnel's descriptor
+    /// open and the caller's.
+    #[test]
+    fn a_cancelled_dial_returns_at_once_and_leaves_the_fd_alone() {
+        let _g = lock(&TEST_LOCK);
+        let (url, _relay) = silent_relay_url();
+        let dir = tempfile::tempdir().unwrap();
+        // The "TUN": a pipe, so whether the fd survived is a write and a read.
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let tun_fd = std::os::fd::AsRawFd::as_raw_fd(&writer);
+
+        let canceller = ConnectCanceller::new();
+        let stop = canceller.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.cancel();
+            Instant::now()
+        });
+        let started = Instant::now();
+        let result = connect(
+            url,
+            tun_fd,
+            Box::new(NoProtector),
+            None,
+            Some(dir.path().to_string_lossy().into_owned()),
+            Some(canceller.clone()),
+        );
+        let returned = Instant::now();
+        let cancelled_at = stopper.join().unwrap();
+        assert!(matches!(result, Err(ConnectError::Cancelled)), "{result:?}");
+        assert!(canceller.is_cancelled());
+        assert!(
+            returned.duration_since(cancelled_at) < Duration::from_millis(500),
+            "returned {:?} after the cancel",
+            returned.duration_since(cancelled_at)
+        );
+        assert!(
+            returned.duration_since(started) < spora_core::Timings::default().relay_dial_timeout,
+            "the dial ran its course"
+        );
+
+        // Still open, still the same pipe, still ours: Rust neither closed
+        // nor adopted it (an adopted one would be closed under the writer,
+        // and std aborts on that in a debug build).
+        use std::io::{Read, Write};
+        writer.write_all(b"still mine").unwrap();
+        drop(writer);
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "still mine");
+
+        // The run is on record as one that never connected, stopped in the
+        // middle of its relay dial.
+        let record = closed_record(dir.path());
+        let dial = record
+            .steps_of(StepKind::RelayDial)
+            .last()
+            .expect("a relay_dial step");
+        assert_eq!(dial.outcome, spora_core::record::StepOutcome::Abandoned);
+        assert_eq!(record.close.unwrap().outcome, Outcome::NeverConnected);
+    }
+
+    /// A canceller cancelled before the call (the user stopped while the app
+    /// was still setting up): no dial at all, the descriptor untouched.
+    #[test]
+    fn a_dial_cancelled_beforehand_never_starts() {
+        let _g = lock(&TEST_LOCK);
+        let (url, _relay) = silent_relay_url();
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let tun_fd = std::os::fd::AsRawFd::as_raw_fd(&writer);
+        let canceller = ConnectCanceller::new();
+        canceller.cancel();
+        canceller.cancel();
+        let started = Instant::now();
+        let result = connect_utun(url, tun_fd, None, None, None, None, Some(canceller));
+        assert!(matches!(result, Err(ConnectError::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // still open: a write to its pipe goes through
+        use std::io::Write;
+        (&writer).write_all(b"x").unwrap();
     }
 
     #[test]

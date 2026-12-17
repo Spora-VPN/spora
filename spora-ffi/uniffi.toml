@@ -1,0 +1,10 @@
+# uniffi-bindgen reads this in library mode (build-ffi.sh, build-ffi-apple.sh,
+# spora-android's scripts/build-native.sh).
+
+[bindings.kotlin]
+# Objects (ConnectCanceller) are freed by a cleaner. The default one calls
+# java.lang.ref.Cleaner, API 33, behind a class lookup that Android lint
+# cannot see, so lint fails the app (minSdk 26). This one picks Android's
+# SystemCleaner by SDK_INT (from API 34; JNA's cleaner below), which lint
+# follows. Kotlin bindings serve only the Android app.
+android_cleaner = true

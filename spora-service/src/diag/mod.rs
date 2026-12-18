@@ -983,7 +983,7 @@ impl Writer {
         crash::sweep(&cfg.dir, cfg.crash_keep, cfg.crash_max_age);
         let pid = std::process::id();
         // Before the file exists, so no sweep ever sees it unprotected.
-        let live = hold_live_lock(&cfg.dir, pid, try_lock);
+        let live = take_live_lock(&cfg.dir, pid);
         let (path, file, stamp_ms) = new_log_file(&cfg.dir, pid, 0)?;
         let mut w = Writer {
             cfg,
@@ -1282,6 +1282,19 @@ fn live_lock_pid(name: &str) -> Option<u32> {
         .strip_suffix(".lock")?
         .parse()
         .ok()
+}
+
+/// This process's live lock, where it may hold one. Never on iOS: there the
+/// log is in the container an app shares with its extensions, and the
+/// system ends a process that it suspends holding a file lock in such a
+/// container (RunningBoard's `0xdead10cc`, with a crash report), which an
+/// app is whenever it leaves the screen. Sweeping there is what it was
+/// before live locks: a quiet writer's file, if the oldest, may go.
+fn take_live_lock(dir: &Path, pid: u32) -> Option<File> {
+    if cfg!(target_os = "ios") {
+        return None;
+    }
+    hold_live_lock(dir, pid, try_lock)
 }
 
 /// Take this process's live lock with `lock` ([`try_lock`]; a parameter for

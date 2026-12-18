@@ -541,7 +541,10 @@ Key facts:
   sweep spares its file; the sweep probes it through a read+write descriptor
   that never creates the file, as a read-only one fails on NFS whether or not
   it is held; where locks are unsupported a writer deletes its lock file at
-  once and nothing is spared), rotated at 1 MiB, capped at 16 MiB / 14 days, written by a thread
+  once and nothing is spared; on iOS no writer takes one, because the
+  system ends an app it suspends holding a file lock in the container it
+  shares with its extensions, `0xdead10cc`, and every app is suspended
+  when it leaves the screen), rotated at 1 MiB, capped at 16 MiB / 14 days, written by a thread
   behind a bounded channel; callers never block. Each call site has a budget
   (burst 60, then one line per 10 s; a platform tag 4x): what a site holds
   back, a full queue drops or a failing disk loses is summarized in a

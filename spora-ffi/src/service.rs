@@ -81,12 +81,9 @@ fn platform_secondary() -> Option<Secondary> {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn platform_secondary() -> Option<Secondary> {
     use log::LevelFilter;
-    let logger = oslog::OsLogger::new("to.spora")
-        .level_filter(LevelFilter::Debug)
-        .category_level_filter("quinn", LevelFilter::Warn)
-        .category_level_filter("quinn_proto", LevelFilter::Warn)
-        .category_level_filter("quinn_udp", LevelFilter::Warn)
-        .category_level_filter("smoltcp", LevelFilter::Warn);
+    // The dependencies are kept to Warn by `PlatformLog` (`quiet`): a
+    // category filter here would match `quinn`, never `quinn::connection`.
+    let logger = oslog::OsLogger::new("to.spora").level_filter(LevelFilter::Debug);
     Some(Secondary::new(
         Box::new(PlatformLog::new(logger)),
         LevelFilter::Debug,
@@ -110,10 +107,24 @@ fn withheld_from_platform(target: &str, release: bool) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
-/// The platform's logger behind [`withheld_from_platform`]. A filter of its
-/// own rather than an entry in each logger's filter: oslog matches a
-/// category exactly where android_logger matches a prefix, and this one is
-/// the same on every platform, tests included.
+/// Targets the platform's log takes only from Warn up: the dependencies
+/// that log at Info and below as a matter of course, matched by prefix
+/// (`quinn::connection` is quinn's: it logs its connection driver's span,
+/// `drive; id=0`, at Info on every poll, thousands of lines a second in a
+/// busy tunnel). The diagnostic file keeps them out by its own list
+/// (spora-service's `file_level`).
+#[cfg(any(test, target_os = "android", target_os = "macos", target_os = "ios"))]
+const QUIET_PREFIXES: &[&str] = &["quinn", "smoltcp", "tracing"];
+
+#[cfg(any(test, target_os = "android", target_os = "macos", target_os = "ios"))]
+fn quiet(target: &str, level: log::Level) -> bool {
+    level > log::Level::Warn && QUIET_PREFIXES.iter().any(|p| target.starts_with(p))
+}
+
+/// The platform's logger behind [`withheld_from_platform`] and [`quiet`].
+/// A filter of its own rather than an entry in each logger's filter: oslog
+/// matches a category exactly where android_logger matches a prefix, and
+/// this one is the same on every platform, tests included.
 #[cfg(any(test, target_os = "android", target_os = "macos", target_os = "ios"))]
 struct PlatformLog<L> {
     inner: L,
@@ -133,11 +144,13 @@ impl<L: log::Log> PlatformLog<L> {
 #[cfg(any(test, target_os = "android", target_os = "macos", target_os = "ios"))]
 impl<L: log::Log> log::Log for PlatformLog<L> {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        !withheld_from_platform(m.target(), self.release) && self.inner.enabled(m)
+        !withheld_from_platform(m.target(), self.release)
+            && !quiet(m.target(), m.level())
+            && self.inner.enabled(m)
     }
 
     fn log(&self, r: &log::Record) {
-        if !withheld_from_platform(r.target(), self.release) {
+        if !withheld_from_platform(r.target(), self.release) && !quiet(r.target(), r.level()) {
             self.inner.log(r);
         }
     }
@@ -670,6 +683,44 @@ mod tests {
             PlatformLog::new(Seen::default()).release,
             !cfg!(debug_assertions)
         );
+    }
+
+    /// quinn, smoltcp and tracing reach the platform's log from Warn up,
+    /// under any target of theirs: oslog's own filter matched `quinn` and
+    /// let `quinn::connection` through at Info, a line on every poll.
+    #[test]
+    fn dependencies_reach_the_platform_log_from_warn_up() {
+        let platform = PlatformLog::new(Seen::default());
+        let lines = [
+            ("quinn::connection", log::Level::Info, false),
+            ("quinn::connection", log::Level::Warn, true),
+            ("quinn", log::Level::Debug, false),
+            ("quinn_proto::connection", log::Level::Info, false),
+            ("quinn_udp", log::Level::Error, true),
+            ("smoltcp::iface", log::Level::Info, false),
+            ("tracing::span", log::Level::Info, false),
+            ("spora_core::server", log::Level::Info, true),
+            ("spora_core::server", log::Level::Debug, true),
+            ("app", log::Level::Info, true),
+        ];
+        for (target, level, expected) in lines {
+            let m = log::Metadata::builder().target(target).level(level).build();
+            assert_eq!(
+                log::Log::enabled(&platform, &m),
+                expected,
+                "{target} {level}"
+            );
+            log::Log::log(
+                &platform,
+                &log::Record::builder()
+                    .metadata(m)
+                    .args(format_args!("drive; id=0"))
+                    .build(),
+            );
+        }
+        let seen = platform.inner.0.into_inner().unwrap();
+        let expected: Vec<&str> = lines.iter().filter(|l| l.2).map(|l| l.0).collect();
+        assert_eq!(seen, expected);
     }
 
     fn status_off() -> TelemetryStatus {

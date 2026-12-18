@@ -772,7 +772,10 @@ Composition (client side): `QuicPeerTransport → UpgradableTransport → KeepAl
   device read those, and bug reports carry them): `PlatformLog` wraps the
   platform logger in `spora-ffi/src/service.rs`, a prefix match the same
   on every platform (oslog's own category filter matches exactly); debug
-  builds let them through for development. `spora-core/tests/flow_log_target.rs`
+  builds let them through for development. The same wrapper keeps quinn,
+  smoltcp and tracing, under any target of theirs, to Warn in the platform
+  log (`quiet`): oslog's filter held `quinn` and let `quinn::connection`
+  through at Info, a `drive; id=0` line on every poll of a connection. `spora-core/tests/flow_log_target.rs`
   guards the flow lines. The vendored netstack follows the same rule: it logs
   through `tracing`'s `log` bridge, which carries an event's `target:` over,
   and every line of its that names a flow's address (malformed-packet errors

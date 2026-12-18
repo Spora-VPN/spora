@@ -4,8 +4,8 @@
 //! channels so scenarios (on the main thread) drive everything synchronously.
 //!
 //! Threading: peers MUST run via [`Netns::spawn_host`] (current-thread
-//! runtime on a thread `setns`'d into the namespace; the sharer optionally
-//! on a multi-thread runtime started from that thread, see
+//! runtime on a thread `setns`'d into the namespace; the sharer and the
+//! client optionally on a multi-thread runtime started from that thread, see
 //! [`LabPeerOpts::sharer_runtime`]) — every socket the peer ever creates,
 //! including direct-upgrade punch sockets and netstack egress sockets, then
 //! lands in the right namespace. All handle methods are
@@ -67,9 +67,17 @@ pub struct LabPeerOpts {
     /// (`Config::dns_forwarder`, see spora-core's `dns`).
     pub dns: DnsExit,
     /// Share side only: the runtime the sharer's host runs on. The lab's
-    /// current-thread host by default; the perf suite's share-CPU scenario
-    /// runs the apps' multi-thread runtime too.
+    /// current-thread host unless `SPORA_LAB_SHARER_RUNTIME` names another
+    /// (`current`, `multi:<workers>`; see [`HostRuntime::parse`]), so any
+    /// suite can run on the apps' runtime (the FFI's, with
+    /// `spora_core::RUNTIME_WORKERS` workers); the perf suite's share-CPU
+    /// scenario runs that one by default.
     pub sharer_runtime: HostRuntime,
+    /// Client side only: the runtime the client's host runs on, the same way
+    /// from `SPORA_LAB_CLIENT_RUNTIME`. The traffic pump (the lab's TUN and
+    /// applications) stays on the pinned host thread; the tunnel's tasks run
+    /// on the runtime's workers.
+    pub client_runtime: HostRuntime,
 }
 
 /// The sharer's DNS forwarder in a scenario.
@@ -88,6 +96,16 @@ pub enum DnsExit {
     Forwarder(Arc<spora_core::dns::DnsForwarder>),
 }
 
+/// The runtime `var` names, else the lab's current-thread host. A value
+/// that does not parse stops the suite: a comparison must not quietly run
+/// on the default.
+fn runtime_from_env(var: &str) -> HostRuntime {
+    match HostRuntime::from_env(var) {
+        Ok(runtime) => runtime.unwrap_or_default(),
+        Err(e) => panic!("{e}"),
+    }
+}
+
 impl LabPeerOpts {
     /// Default-timing options against the given relay + STUN endpoints
     /// (typically `wan.relay_addr()` / `wan.stun_server()`).
@@ -101,7 +119,8 @@ impl LabPeerOpts {
             record: None,
             share: None,
             dns: DnsExit::Default,
-            sharer_runtime: HostRuntime::CurrentThread,
+            sharer_runtime: runtime_from_env("SPORA_LAB_SHARER_RUNTIME"),
+            client_runtime: runtime_from_env("SPORA_LAB_CLIENT_RUNTIME"),
         }
     }
 
@@ -708,7 +727,7 @@ pub fn start_client(ns: &Netns, url: Url, opts: &LabPeerOpts) -> Result<ClientHa
     let (result_tx, result_rx) = mpsc::channel::<Result<KnobPair, String>>();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<TrafficCmd>();
 
-    let host = ns.spawn_host("client", move |_cancel| async move {
+    let host = ns.spawn_host_on("client", opts.client_runtime, move |_cancel| async move {
         match spora_core::connect(url, &config).await {
             Ok(connected) => {
                 let _ = result_tx.send(Ok((

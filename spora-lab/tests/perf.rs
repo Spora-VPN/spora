@@ -999,7 +999,8 @@ fn efficiency_report() -> Result<(), String> {
 ///   off, the per-byte cost (and the least noisy figure).
 ///
 /// `SPORA_LAB_SHARER_RUNTIME` runs the sharer on another runtime to compare:
-/// `current` (the lab's one-thread host) or `multi:<workers>`.
+/// `current` (the lab's one-thread host) or `multi:<workers>`; the client
+/// runs where `SPORA_LAB_CLIENT_RUNTIME` says, as in every suite.
 fn share_cpu() -> Result<(), String> {
     use spora_lab::netns::HostRuntime;
 
@@ -1008,20 +1009,10 @@ fn share_cpu() -> Result<(), String> {
     const CONNS: usize = 100;
     const ANSWER_BYTES: u64 = 16 * 1024;
 
-    let runtime = match std::env::var("SPORA_LAB_SHARER_RUNTIME").ok().as_deref() {
-        None | Some("") => HostRuntime::MultiThread {
+    let runtime =
+        HostRuntime::from_env("SPORA_LAB_SHARER_RUNTIME")?.unwrap_or(HostRuntime::MultiThread {
             workers: spora_core::RUNTIME_WORKERS,
-        },
-        Some("current") => HostRuntime::CurrentThread,
-        Some(v) => match v.strip_prefix("multi:").map(str::parse::<usize>) {
-            Some(Ok(workers)) => HostRuntime::MultiThread { workers },
-            _ => {
-                return Err(format!(
-                    "SPORA_LAB_SHARER_RUNTIME={v:?}: want current or multi:<n>"
-                ));
-            }
-        },
-    };
+        });
 
     let topo = Topology::build(&TopologySpec::new(NatKind::Open, NatKind::Open))?;
     let wan = services::start_wan(&topo.wan, relay::State::default)?;

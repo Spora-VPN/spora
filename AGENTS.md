@@ -91,7 +91,7 @@ Workspace members (resolver v3):
 - **spora-wincore**, **spora-winui** — Windows service + UI.
 - **relay** — Dumb UDP relay (both `lib.rs` for use in tests and `main.rs` for the open binary). Forwards packets between peers by inspecting QUIC long-header DCIDs and tracking a small flow table. Speaks no QUIC, holds no TLS keys. Who may register is an `authz::Authorizer`: built in are `Open` and `StaticToken` (`--token-file`); `server::run` is the whole binary minus its flags, so a closed binary (the commercial relay, private repo `../spora-managed-relay`) links this crate and supplies its own authorizer. Tokens are opaque bytes here, end to end. The forwarding loop (`serve`) reads first: each round it reads every datagram the socket holds into its own queue (`QUEUE_DATAGRAMS`, 2048 slots, a ring it reads into and sends from), sends at most `SEND_BURST` (8) from the head, yields to the runtime if more are queued, and reads again; order is kept, and a full queue stops the reading, so overflow is still dropped and counted by the kernel at the socket. Read one, send one, as it was up to 0.3.4, left bursts in the socket's receive buffer (208 KiB on a stock Linux, about 92 full-size datagrams), and several busy sessions through one relay lost datagrams there by the thousand with the relay under half a core (netns lab, eight relayed TCP downloads at once: 114 to 155 Mbit/s in all at a 50 ms round trip before, 398 to 400 after, which is what the same eight get on a direct path; not yet measured on a real host). `server::run` runs that loop as a task of its own (on a multi-threaded runtime the thread that calls `run` never watches the sockets itself, and every wait there cost a second thread switch: about a fifth of the relay's CPU at real round trips in the lab), stopped when `run`'s future is dropped. `server::run` serves with the default `server::Tuning`; `server::run_tuned` takes one from a binary that has flags for it (`#[non_exhaustive]`: start from `Tuning::default()`). Today that is `udp_buffer` (`--udp-buffer`, 8 MiB): the size asked for as the socket's `SO_RCVBUF` and `SO_SNDBUF`, for the moments the relay's task is not running at all. The host's limit cuts the request (Linux `net.core.rmem_max`/`wmem_max`), so `run` logs what the socket got and warns when that is short; `relay/README.md`, "Carrying many sessions", has the sysctl and how to read a running relay's drops (`ss -ulnm`).
 - **relay-client** — Tiny client of the relay protocol: the wire-protocol constants (`protocol` module), the TCP preambles (`tcp`), a share's credentials (`credential`: `Credential` per relay endpoint, `Credentials` = the share's mutable relay token) and the sharer's `register_loop` helper.
-- **spora-lab** — Network-namespace e2e test lab (test-only; see `.local/docs/lab.md`): runs the real sharer/client/relay across netns topologies with iptables NAT flavors and netem conditions, in-process (one pinned thread + current-thread tokio runtime per simulated host; the sharer optionally on the apps' multi-thread runtime, see "CPU per packet").
+- **spora-lab** — Network-namespace e2e test lab (test-only; see `.local/docs/lab.md`): runs the real sharer/client/relay across netns topologies with iptables NAT flavors and netem conditions, in-process (one pinned thread + current-thread tokio runtime per simulated host; the sharer and the client optionally on the apps' multi-thread runtime, see "CPU per packet").
 
 ## Architecture
 
@@ -470,13 +470,23 @@ of CPU an hour. What is known:
   19%, its sleeps per MiB by half; two workers wake as often as eight. The
   cost is a one-core ceiling (1.7–2.9 Gbit/s in the lab). Platform
   callbacks run on that worker and stall every tunnel while they run. The
-  CLI still runs `#[tokio::main]` (a worker per core).
+  CLI still runs `#[tokio::main]` (a worker per core). The `perf` and
+  `mobile_uplink` suites with sharer and client both on one worker against
+  both on eight (release, two rounds each): every shaped throughput, setup
+  and upgrade time and loaded round trip the same within 2%, unshaped
+  direct QUIC 2.4–2.7 Gbit/s either way, the sharer's CPU per GiB −56% and
+  the client's −17%. On a Xiaomi phone (8 cores, LTE, screen off) a share
+  on one worker (and 0.3.6's other changes) took 26–28% less CPU per MB
+  and per short connection than 0.3.5 on eight.
 - **Measuring it**: `cargo test --release -p spora-lab --test perf --
   share_cpu` (release: debug CPU figures mean nothing) runs the sharer on
-  the apps' runtime (`LabPeerOpts.sharer_runtime`, `HostRuntime`;
-  `SPORA_LAB_SHARER_RUNTIME=current|multi:<n>` to compare) and reports CPU
-  and sleeps per MiB and per short connection. `HostHandle::cpu_time` sums
-  every thread of a host's runtime (blocking pool included, not threads
+  the apps' runtime and reports CPU and sleeps per MiB and per short
+  connection. Every lab suite's sharers and clients run on the lab's
+  one-thread host unless `SPORA_LAB_SHARER_RUNTIME` /
+  `SPORA_LAB_CLIENT_RUNTIME` say `current` or `multi:<workers>`
+  (`LabPeerOpts.sharer_runtime`/`client_runtime`, `HostRuntime`), so the
+  throughput and latency gates can be run on the apps' runtime too.
+  `HostHandle::cpu_time` sums every thread of a host's runtime (blocking pool included, not threads
   the host's code starts itself), `HostHandle::waits` their voluntary
   context switches. Sleeps are the cleaner signal: a thread's CPU time
   also takes in the lab's kernel forwarding that ran on it (±15% per run at

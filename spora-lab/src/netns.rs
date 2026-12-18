@@ -39,6 +39,30 @@ pub enum HostRuntime {
     MultiThread { workers: usize },
 }
 
+impl HostRuntime {
+    /// `current` or `multi:<workers>`.
+    pub fn parse(v: &str) -> Result<HostRuntime, String> {
+        match v {
+            "current" => Ok(HostRuntime::CurrentThread),
+            _ => match v.strip_prefix("multi:").map(str::parse::<usize>) {
+                Some(Ok(workers)) if workers > 0 => Ok(HostRuntime::MultiThread { workers }),
+                _ => Err(format!("{v:?}: want current or multi:<workers>")),
+            },
+        }
+    }
+
+    /// The runtime the environment variable `var` names, `None` when it is
+    /// unset or empty.
+    pub fn from_env(var: &str) -> Result<Option<HostRuntime>, String> {
+        match std::env::var(var) {
+            Ok(v) if !v.is_empty() => HostRuntime::parse(&v)
+                .map(Some)
+                .map_err(|e| format!("{var}={e}")),
+            _ => Ok(None),
+        }
+    }
+}
+
 impl Netns {
     /// `ip netns add <name>` — requires the harness namespaces to be set up.
     pub fn add(name: &str) -> Result<Netns, String> {

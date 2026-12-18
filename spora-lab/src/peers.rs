@@ -4,9 +4,11 @@
 //! channels so scenarios (on the main thread) drive everything synchronously.
 //!
 //! Threading: peers MUST run via [`Netns::spawn_host`] (current-thread
-//! runtime on a thread `setns`'d into the namespace) — every socket the peer
-//! ever creates, including direct-upgrade punch sockets and netstack egress
-//! sockets, then lands in the right namespace. All handle methods are
+//! runtime on a thread `setns`'d into the namespace; the sharer optionally
+//! on a multi-thread runtime started from that thread, see
+//! [`LabPeerOpts::sharer_runtime`]) — every socket the peer ever creates,
+//! including direct-upgrade punch sockets and netstack egress sockets, then
+//! lands in the right namespace. All handle methods are
 //! blocking with explicit timeouts; they are meant to be called from
 //! scenario code on the suite main thread (never from inside a host
 //! runtime).
@@ -26,7 +28,7 @@ use spora_core::{Config, ConnectResult, TunnelEvent};
 use url::Url;
 
 use crate::harness;
-use crate::netns::{HostHandle, Netns};
+use crate::netns::{HostHandle, HostRuntime, Netns};
 use crate::traffic::{BulkStats, EchoStats, TcpOpts, TrafficCmd, TrafficPump};
 
 /// How long `start_sharer` waits for `share()` to come up (it only binds a
@@ -64,6 +66,10 @@ pub struct LabPeerOpts {
     /// Share side only: what the sharer's DNS forwarder does
     /// (`Config::dns_forwarder`, see spora-core's `dns`).
     pub dns: DnsExit,
+    /// Share side only: the runtime the sharer's host runs on. The lab's
+    /// current-thread host by default; the perf suite's share-CPU scenario
+    /// runs the apps' multi-thread runtime too.
+    pub sharer_runtime: HostRuntime,
 }
 
 /// The sharer's DNS forwarder in a scenario.
@@ -95,6 +101,7 @@ impl LabPeerOpts {
             record: None,
             share: None,
             dns: DnsExit::Default,
+            sharer_runtime: HostRuntime::CurrentThread,
         }
     }
 
@@ -268,11 +275,18 @@ impl SharerHandle {
         self.events.discard_pending();
     }
 
-    /// CPU time consumed by the sharer's host thread so far (the whole share
-    /// side: QUIC, netstack, egress sockets — everything runs on this one
-    /// pinned thread). See [`HostHandle::cpu_time`].
+    /// CPU time consumed by the sharer's host so far (the whole share side:
+    /// QUIC, netstack, egress sockets — on the pinned thread, and on the
+    /// workers of a [`HostRuntime::MultiThread`]). See
+    /// [`HostHandle::cpu_time`].
     pub fn cpu_time(&self) -> Option<Duration> {
         self.host.as_ref()?.cpu_time()
+    }
+
+    /// How many times the sharer's threads have gone to sleep so far. See
+    /// [`HostHandle::waits`].
+    pub fn waits(&self) -> Option<u64> {
+        self.host.as_ref()?.waits()
     }
 
     /// Cancel the share session and join the host thread.
@@ -311,7 +325,7 @@ pub fn start_sharer(ns: &Netns, opts: &LabPeerOpts) -> Result<SharerHandle, Stri
     let (device, share) = opts.sharer_identity();
     let (url_tx, url_rx) = mpsc::channel::<Result<Url, String>>();
 
-    let host = ns.spawn_host("sharer", move |cancel| async move {
+    let host = ns.spawn_host_on("sharer", opts.sharer_runtime, move |cancel| async move {
         match spora_core::share(device, share, config).await {
             Ok(session) => {
                 let _ = url_tx.send(Ok(session.url.clone()));

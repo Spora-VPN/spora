@@ -431,6 +431,34 @@ pub const FLOW_LOG_TARGET: &str = "spora_core::flow";
 /// history measured in days rather than hours.
 pub const STATS_LOG_TARGET: &str = "spora_core::stats";
 
+/// Worker threads for the tokio runtime an app runs tunnels on (the FFI's):
+/// one. A tunnel is a chain of tasks that wake one another for every
+/// packet (the netstack, the egress queue, quinn's connection driver, the
+/// socket), and on a multi-thread runtime with several workers each wake
+/// may land on another worker: a futex to unpark it, an eventfd write to
+/// break its `epoll_wait`, a cache-cold core. On a phone with tokio's
+/// default (a worker per core, 8) that was about a quarter of the share's
+/// CPU. One worker runs the chain on one thread and sleeps once per burst
+/// of packets instead.
+///
+/// Measured with the lab's `perf` suite (`share_cpu`: a direct session on a
+/// 10 Mbit/s, 40 ms link, the share's threads only), 8 workers against one:
+/// 45 against 37 ms of CPU per MiB relayed, its threads asleep and woken
+/// 860 against 400 times per MiB; 2.9 against 2.35 ms and 47 against 17
+/// wakes per short connection, where one worker makes half the system calls
+/// and no futex call at all. Two workers wake about as often as eight.
+/// Unshaped, 6.6 against 3.7 ms per MiB. The price is one core: one worker
+/// peaked at 1.7 to 2.9 Gbit/s there, against 2.2 to 3.0 with eight at
+/// twice the CPU per byte (the chain is serial, so more workers buy wakes,
+/// not much throughput).
+///
+/// Nothing in the core blocks a worker for long: the connection log, the
+/// record and the diagnostic log write on threads of their own, name
+/// lookups go to the blocking pool. A platform callback (the socket
+/// protector, the event hook) runs on the worker and holds every tunnel
+/// while it runs, so it must stay short, as it always had to.
+pub const RUNTIME_WORKERS: usize = 1;
+
 /// Built-in STUN fallback order. The first four answered from the Russian
 /// field-lab node when selected; Google remains last for networks where it is
 /// reachable. Provider diversity precedes Cloudflare's alternate port.

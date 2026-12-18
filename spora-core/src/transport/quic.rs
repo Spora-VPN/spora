@@ -220,6 +220,7 @@ impl QuicPeerTransport {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             let (mut last_tx, mut last_rx, mut last_lost) = (0u64, 0u64, 0u64);
+            let (mut last_udp, mut last_ios) = (0u64, 0u64);
             loop {
                 tick.tick().await;
                 if stats_conn.close_reason().is_some() {
@@ -232,11 +233,15 @@ impl QuicPeerTransport {
                     s.frame_rx.datagram,
                     s.path.lost_packets,
                 );
+                // UDP datagrams out and the send calls that carried them
+                // (more than one a call is GSO batching).
+                let (udp, ios) = (s.udp_tx.datagrams, s.udp_tx.ios);
                 debug!(
                     target: crate::STATS_LOG_TARGET,
                     "QUIC path stats: rtt={:?} cwnd={} mtu={} mds={:?} | \
                      datagrams tx={} (+{}) rx={} (+{}) | lost_pkts={} (+{}) black_holes={} | \
-                     egress queued={} codel_drops={} overflow_drops={}",
+                     egress queued={} codel_drops={} overflow_drops={} | \
+                     udp tx +{} in +{} sends",
                     s.path.rtt,
                     s.path.cwnd,
                     s.path.current_mtu,
@@ -251,10 +256,14 @@ impl QuicPeerTransport {
                     q.queued_bytes,
                     q.codel_drops,
                     q.overflow_drops,
+                    udp.saturating_sub(last_udp),
+                    ios.saturating_sub(last_ios),
                 );
                 last_tx = txd;
                 last_rx = rxd;
                 last_lost = lost;
+                last_udp = udp;
+                last_ios = ios;
             }
         });
 

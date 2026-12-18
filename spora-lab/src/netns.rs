@@ -1,5 +1,6 @@
 //! Named network namespaces: shell commands inside them, and "host" threads
-//! pinned into them running current-thread tokio runtimes.
+//! pinned into them running tokio runtimes (current-thread by default; see
+//! [`HostRuntime`]).
 //!
 //! Socket-binding rule: a socket lives in the netns of the thread that
 //! creates it. spora-core binds sockets only from tokio tasks (verified —
@@ -13,13 +14,29 @@ use std::ffi::CString;
 use std::future::Future;
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 pub struct Netns {
     name: String,
+}
+
+/// The runtime a host runs its tasks on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostRuntime {
+    /// A current-thread runtime on the pinned host thread: every task of the
+    /// host runs on that one thread (the lab's default).
+    #[default]
+    CurrentThread,
+    /// A multi-thread runtime with this many workers, which the pinned host
+    /// thread `block_on`s the host's future on: the shape of an app's
+    /// runtime (the FFI's), where the call that starts a share returns and
+    /// its tasks run on the workers. The workers and the blocking pool are
+    /// spawned from the host thread or from each other, so they inherit its
+    /// namespace like everything else.
+    MultiThread { workers: usize },
 }
 
 impl Netns {
@@ -73,6 +90,20 @@ impl Netns {
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = ()>,
     {
+        self.spawn_host_on(label, HostRuntime::CurrentThread, make)
+    }
+
+    /// [`spawn_host`](Netns::spawn_host) on the given runtime.
+    pub fn spawn_host_on<F, Fut>(
+        &self,
+        label: &str,
+        runtime: HostRuntime,
+        make: F,
+    ) -> Result<HostHandle, String>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()>,
+    {
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         // The thread must NOT hold an owning `Netns`: if entry (or the spawn
@@ -80,21 +111,40 @@ impl Netns {
         // topology still owns. Capture only the path.
         let ns_path = self.path();
         let label = format!("{}@{}", label, self.name);
-        let tid: Arc<OnceLock<libc::pid_t>> = Arc::new(OnceLock::new());
-        let tid_in = tid.clone();
+        let threads = Arc::new(HostThreads::default());
+        let threads_in = threads.clone();
         let thread = std::thread::Builder::new()
             .name(label.clone())
             .spawn(move || {
                 // First thing: publish the tid so HostHandle::cpu_time can
-                // account this thread (everything the host does — peer tasks,
-                // netstack, blocking handle calls — runs right here).
-                let _ = tid_in.set(unsafe { libc::gettid() });
+                // account this thread (on a current-thread runtime everything
+                // the host does — peer tasks, netstack, blocking handle calls
+                // — runs right here).
+                threads_in.started();
                 if let Err(e) = enter_by_path(&ns_path) {
                     log::error!("host {label}: {e}");
                     return;
                 }
-                let rt = tokio::runtime::Builder::new_current_thread()
+                let mut builder = match runtime {
+                    HostRuntime::CurrentThread => tokio::runtime::Builder::new_current_thread(),
+                    HostRuntime::MultiThread { workers } => {
+                        let mut b = tokio::runtime::Builder::new_multi_thread();
+                        // The host's label (up to its '@') names its
+                        // runtime's threads, for ps, top and strace.
+                        let name = label.split('@').next().unwrap_or("host");
+                        b.worker_threads(workers.max(1))
+                            .thread_name(format!("{name}-rt"));
+                        b
+                    }
+                };
+                // Every thread the runtime starts (workers, the blocking
+                // pool) counts toward the host's CPU too.
+                let on_start = threads_in.clone();
+                let on_stop = threads_in.clone();
+                let rt = builder
                     .enable_all()
+                    .on_thread_start(move || on_start.started())
+                    .on_thread_stop(move || on_stop.stopped())
                     .build()
                     .expect("build host runtime");
                 rt.block_on(async move {
@@ -104,12 +154,15 @@ impl Netns {
                         _ = fut => {}
                     }
                 });
+                // A multi-thread runtime's drop waits for its workers; a task
+                // stuck in a blocking call must not hang the suite.
+                rt.shutdown_timeout(Duration::from_secs(2));
             })
             .map_err(|e| format!("spawn host thread: {e}"))?;
         Ok(HostHandle {
             cancel,
             thread: Some(thread),
-            tid,
+            threads,
         })
     }
 }
@@ -122,13 +175,71 @@ impl Drop for Netns {
     }
 }
 
+/// The threads of one host: the pinned host thread and every thread its
+/// runtime started, by kernel tid, and what the ones that have exited used.
+#[derive(Default)]
+struct HostThreads {
+    inner: Mutex<HostThreadsInner>,
+}
+
+#[derive(Default)]
+struct HostThreadsInner {
+    live: Vec<libc::pid_t>,
+    exited: Duration,
+    exited_waits: u64,
+}
+
+impl HostThreads {
+    /// Called on the thread itself, first thing.
+    fn started(&self) {
+        let tid = unsafe { libc::gettid() };
+        self.inner.lock().unwrap().live.push(tid);
+    }
+
+    /// Called on the thread itself, last thing: what it used is kept.
+    fn stopped(&self) {
+        let tid = unsafe { libc::gettid() };
+        let used = own_thread_cpu_time();
+        let waits = thread_waits(tid).unwrap_or(0);
+        let mut inner = self.inner.lock().unwrap();
+        inner.live.retain(|t| *t != tid);
+        inner.exited += used;
+        inner.exited_waits += waits;
+    }
+
+    fn waits(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        if inner.live.is_empty() {
+            return None;
+        }
+        let mut total = inner.exited_waits;
+        for tid in &inner.live {
+            total += thread_waits(*tid)?;
+        }
+        Some(total)
+    }
+
+    fn cpu_time(&self) -> Option<Duration> {
+        let inner = self.inner.lock().unwrap();
+        if inner.live.is_empty() {
+            return None;
+        }
+        let mut total = inner.exited;
+        for tid in &inner.live {
+            total += thread_cpu_time(*tid)?;
+        }
+        Some(total)
+    }
+}
+
 /// Owns a host thread; cancels and joins it on `stop()`/drop.
 pub struct HostHandle {
     cancel: CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// The host thread's kernel tid, published first thing by the thread
-    /// itself — lets [`cpu_time`](HostHandle::cpu_time) read its /proc stat.
-    tid: Arc<OnceLock<libc::pid_t>>,
+    /// The host thread's and its runtime's threads, each published by the
+    /// thread itself as it starts — lets [`cpu_time`](HostHandle::cpu_time)
+    /// read their /proc entries.
+    threads: Arc<HostThreads>,
 }
 
 impl HostHandle {
@@ -136,20 +247,24 @@ impl HostHandle {
         self.shutdown();
     }
 
-    /// CPU time (utime + stime) consumed by the host thread so far, from
-    /// `/proc/self/task/<tid>/stat`. With a current-thread runtime this is
-    /// exactly the simulated host's compute (its tasks never run elsewhere).
-    /// `None` until the thread has published its tid, or once the thread has
-    /// exited (the /proc entry is gone), or on any parse failure.
+    /// CPU time consumed by the host so far: its pinned thread and every
+    /// thread its runtime started (workers, the blocking pool), from
+    /// `/proc/self/task/<tid>/schedstat` (or `stat`'s utime + stime where
+    /// there is none). This is exactly the simulated host's compute, on
+    /// either [`HostRuntime`]; threads the host's code starts on its own
+    /// (`std::thread`) are not in it. `None` until the thread has published
+    /// its tid, once the host has exited, or on any read or parse failure.
     pub fn cpu_time(&self) -> Option<Duration> {
-        let tid = *self.tid.get()?;
-        let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
-        let ticks = stat_cpu_ticks(&stat)?;
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if hz <= 0 {
-            return None;
-        }
-        Some(Duration::from_secs_f64(ticks as f64 / hz as f64))
+        self.threads.cpu_time()
+    }
+
+    /// How many times the host's threads (those [`cpu_time`] counts) have
+    /// gone to sleep so far: their voluntary context switches, each a wait
+    /// that something had to wake (a socket, a timer, another thread).
+    ///
+    /// [`cpu_time`]: HostHandle::cpu_time
+    pub fn waits(&self) -> Option<u64> {
+        self.threads.waits()
     }
 
     fn shutdown(&mut self) {
@@ -222,6 +337,48 @@ pub(crate) fn run_checked(cmd: &mut Command) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// CPU time of thread `tid` of this process: the scheduler's nanosecond
+/// count (`schedstat`, first field), else `stat`'s utime + stime ticks.
+fn thread_cpu_time(tid: libc::pid_t) -> Option<Duration> {
+    if let Ok(s) = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat"))
+        && let Some(ns) = s
+            .split_whitespace()
+            .next()
+            .and_then(|f| f.parse::<u64>().ok())
+    {
+        return Some(Duration::from_nanos(ns));
+    }
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+    let ticks = stat_cpu_ticks(&stat)?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(ticks as f64 / hz as f64))
+}
+
+/// `voluntary_ctxt_switches` of thread `tid` of this process.
+fn thread_waits(tid: libc::pid_t) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// The calling thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`); zero if the
+/// clock cannot be read.
+fn own_thread_cpu_time() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
 /// utime + stime (clock ticks; fields 14 + 15) from a `/proc/.../stat` line.

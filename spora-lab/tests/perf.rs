@@ -50,6 +50,7 @@ fn main() {
             latency_overhead,
             efficiency_report,
             nz_efficiency,
+            share_cpu,
         ],
     );
     // Print/write whatever metrics WERE recorded even when a gate failed —
@@ -974,6 +975,140 @@ fn efficiency_report() -> Result<(), String> {
          cpu {client_ms_per_gb:.0}/{sharer_ms_per_gb:.0} ms/GiB (client/sharer), \
          echo {echo_per_sec:.0} rt/s ({}/{ECHO_COUNT} in {echo_elapsed:.1}s)",
         echo.received
+    );
+
+    client.stop();
+    sharer.stop();
+    Ok(())
+}
+
+/// What the share side spends in CPU per MiB it relays and per short
+/// connection, on the runtime the apps run tunnels on (a multi-thread
+/// runtime of `spora_core::RUNTIME_WORKERS` workers, as the FFI builds it),
+/// over a direct session. Counted over every thread of the sharer's runtime
+/// (`HostHandle::cpu_time`), with how often those threads went to sleep
+/// (`HostHandle::waits`): the cleaner signal, since a thread's CPU time
+/// also takes in kernel forwarding work that happens to run on it.
+/// Report-only:
+/// - `cpu_ms_per_mib.share` / `waits_per_mib.share`: a download through the
+///   share on a link the size of a phone's uplink (10 Mbit/s, 40 ms round
+///   trip), where most of the cost is per wake, not per byte;
+/// - `cpu_ms_per_conn.share` / `waits_per_conn.share`: on the same link,
+///   connect, 8-byte request, 16 KiB answer, close, one after another;
+/// - `cpu_ms_per_mib.share.unshaped`: a download with the shaping taken
+///   off, the per-byte cost (and the least noisy figure).
+///
+/// `SPORA_LAB_SHARER_RUNTIME` runs the sharer on another runtime to compare:
+/// `current` (the lab's one-thread host) or `multi:<workers>`.
+fn share_cpu() -> Result<(), String> {
+    use spora_lab::netns::HostRuntime;
+
+    const DOWNLOAD_BYTES: usize = 8 * MIB;
+    const UNSHAPED_BYTES: usize = 64 * MIB;
+    const CONNS: usize = 100;
+    const ANSWER_BYTES: u64 = 16 * 1024;
+
+    let runtime = match std::env::var("SPORA_LAB_SHARER_RUNTIME").ok().as_deref() {
+        None | Some("") => HostRuntime::MultiThread {
+            workers: spora_core::RUNTIME_WORKERS,
+        },
+        Some("current") => HostRuntime::CurrentThread,
+        Some(v) => match v.strip_prefix("multi:").map(str::parse::<usize>) {
+            Some(Ok(workers)) => HostRuntime::MultiThread { workers },
+            _ => {
+                return Err(format!(
+                    "SPORA_LAB_SHARER_RUNTIME={v:?}: want current or multi:<n>"
+                ));
+            }
+        },
+    };
+
+    let topo = Topology::build(&TopologySpec::new(NatKind::Open, NatKind::Open))?;
+    let wan = services::start_wan(&topo.wan, relay::State::default)?;
+    const SHAPE: &str = "rate 10mbit delay 20ms";
+    shape_client_leg(&topo, SHAPE)?;
+    let mut opts = LabPeerOpts::new(wan.relay_addr(), wan.stun_server());
+    opts.sharer_runtime = runtime;
+
+    let mut sharer = peers::start_sharer(&topo.sharer, &opts)?;
+    let mut client = peers::start_client(&topo.client, sharer.url().clone(), &opts)?;
+    client
+        .wait_event(upgrade_success, EVENT_TIMEOUT)
+        .map_err(|e| format!("client never saw DirectUpgradeSucceeded: {e}"))?;
+    sharer
+        .wait_event(upgrade_success, Duration::from_secs(15))
+        .map_err(|e| format!("sharer never saw DirectUpgradeSucceeded: {e}"))?;
+    // Settle the queued transport swap before measuring (see direct_saturation).
+    let _ = client.udp_echo(svc(ECHO_UDP_PORT), 10, 200, Duration::from_secs(30))?;
+
+    let sample = |sharer: &SharerHandle| -> Result<(Duration, u64), String> {
+        Ok((
+            sharer.cpu_time().ok_or("sharer cpu_time unavailable")?,
+            sharer.waits().ok_or("sharer waits unavailable")?,
+        ))
+    };
+
+    let (cpu0, waits0) = sample(&sharer)?;
+    let dl = client.tcp_download(
+        svc(TCP_SOURCE_PORT),
+        DOWNLOAD_BYTES,
+        perf_opts(),
+        BULK_TIMEOUT,
+    )?;
+    let (cpu1, waits1) = sample(&sharer)?;
+    let mibs = (DOWNLOAD_BYTES / MIB) as f64;
+    let per_mib = (cpu1 - cpu0).as_secs_f64() * 1000.0 / mibs;
+    metrics::record("cpu_ms_per_mib.share", per_mib, "ms/MiB", false, 25.0);
+    let waits_per_mib = (waits1 - waits0) as f64 / mibs;
+    metrics::record("waits_per_mib.share", waits_per_mib, "waits", false, 25.0);
+
+    let started = Instant::now();
+    for i in 0..CONNS {
+        let answer = client.tcp_request(
+            svc(TCP_SOURCE_PORT),
+            ANSWER_BYTES.to_be_bytes().to_vec(),
+            Duration::from_secs(10),
+        )?;
+        if answer.len() as u64 != ANSWER_BYTES {
+            return Err(format!(
+                "connection {i}: {} bytes answered, {ANSWER_BYTES} asked",
+                answer.len()
+            ));
+        }
+    }
+    let conns_elapsed = started.elapsed();
+    let (cpu2, waits2) = sample(&sharer)?;
+    let per_conn = (cpu2 - cpu1).as_secs_f64() * 1000.0 / CONNS as f64;
+    metrics::record("cpu_ms_per_conn.share", per_conn, "ms/conn", false, 25.0);
+    let waits_per_conn = (waits2 - waits1) as f64 / CONNS as f64;
+    metrics::record("waits_per_conn.share", waits_per_conn, "waits", false, 25.0);
+
+    netem::clear_netem(&topo.wan, &topo.wan_if_b)?;
+    netem::clear_netem(topo.nat_b.as_ref().unwrap_or(&topo.client), "wan0")?;
+    let (cpu3, _) = sample(&sharer)?;
+    let fast = client.tcp_download(
+        svc(TCP_SOURCE_PORT),
+        UNSHAPED_BYTES,
+        perf_opts(),
+        BULK_TIMEOUT,
+    )?;
+    let (cpu4, _) = sample(&sharer)?;
+    let per_mib_fast = (cpu4 - cpu3).as_secs_f64() * 1000.0 / (UNSHAPED_BYTES / MIB) as f64;
+    metrics::record(
+        "cpu_ms_per_mib.share.unshaped",
+        per_mib_fast,
+        "ms/MiB",
+        false,
+        15.0,
+    );
+
+    log::info!(
+        "share_cpu ({runtime:?}): {SHAPE}: {per_mib:.1} ms/MiB ({waits_per_mib:.0} waits) at \
+         {:.1} Mbit/s, {per_conn:.2} ms/conn ({waits_per_conn:.1} waits; {CONNS} in {:.1}s); \
+         unshaped {per_mib_fast:.1} ms/MiB at {:.0} Mbit/s",
+        dl.throughput_mbps(),
+        conns_elapsed.as_secs_f64(),
+        fast.throughput_mbps(),
     );
 
     client.stop();

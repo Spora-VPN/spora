@@ -122,8 +122,12 @@ fn wrap_event_hook(cb: Option<Box<dyn EventCallback>>) -> spora_core::EventHook 
     })
 }
 
+/// One worker (`spora_core::RUNTIME_WORKERS`, which says why): every tunnel
+/// task runs on it. `block_on` callers (`start_share`, `connect`) run their
+/// own future on their own thread, as before.
 static RUNTIME: Lazy<Runtime> = Lazy::new(|| {
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(spora_core::RUNTIME_WORKERS)
         .enable_all()
         .build()
         .expect("Failed to build Tokio runtime")

@@ -84,6 +84,7 @@ pub async fn run_tuned(
 ) -> Result<(), String> {
     info!("authorization: {}", authorizer.describe());
     let mut state = State::default().with_authorizer(authorizer.clone());
+    let mut tcp_log = None;
     match opts.session_log {
         Some(cfg) => {
             let path = cfg.path.clone();
@@ -97,6 +98,7 @@ pub async fn run_tuned(
                 )
             })?;
             info!("session log at {} (retention {days} days)", path.display());
+            tcp_log = Some(log.clone());
             state = state.with_session_log(log);
         }
         None => info!("session log DISABLED (--no-session-log)"),
@@ -114,7 +116,7 @@ pub async fn run_tuned(
             info!("tcp-relay listening on TCP {bound}");
             tokio::spawn(crate::tcp::serve_tcp(
                 listener,
-                crate::tcp::TcpRelayState::with_authorizer(authorizer),
+                crate::tcp::TcpRelayState::with_authorizer_and_log(authorizer, tcp_log),
             ));
             Some(bound)
         }

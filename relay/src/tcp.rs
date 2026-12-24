@@ -13,17 +13,21 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, info, warn};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
-use relay_client::protocol::{self, PARK_SIG_DOMAIN, hex};
+use relay_client::protocol::{self, CertHash, PARK_SIG_DOMAIN, hex};
 use relay_client::tcp::{self, Preamble};
 
 use crate::RoutingHash;
 use crate::authz::{self, Authorizer, Carrier, RegistrationCtx};
+use crate::sessionlog::{SessionLog, SessionState};
 
 /// How long a parked connection stays eligible. A sharer may be gone with
 /// no FIN (its host lost power, it moved to another network), and nothing
@@ -59,6 +63,10 @@ const PARK_SWEEP_EVERY: Duration = Duration::from_secs(10);
 struct Parked {
     conn: TcpStream,
     at: Instant,
+    /// Where the sharer parked it from, and which device it is (for the
+    /// session log).
+    source: SocketAddr,
+    cert_hash: CertHash,
 }
 
 /// The replay guard of parks: per routing hash, the last signed timestamp
@@ -74,6 +82,8 @@ pub struct TcpRelayState {
     parked: Mutex<HashMap<RoutingHash, VecDeque<Parked>>>,
     stamps: Mutex<ParkStamps>,
     authorizer: Arc<dyn Authorizer>,
+    /// Records each splice, as the UDP relay does each matched flow.
+    session_log: Option<SessionLog>,
 }
 
 impl TcpRelayState {
@@ -84,6 +94,15 @@ impl TcpRelayState {
 
     /// Parks what `authorizer` allows.
     pub fn with_authorizer(authorizer: Arc<dyn Authorizer>) -> Arc<Self> {
+        Self::with_authorizer_and_log(authorizer, None)
+    }
+
+    /// Parks what `authorizer` allows, and records every splice in
+    /// `session_log`: the log the relay's UDP side writes, if it has one.
+    pub fn with_authorizer_and_log(
+        authorizer: Arc<dyn Authorizer>,
+        session_log: Option<SessionLog>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             parked: Mutex::new(HashMap::new()),
             stamps: Mutex::new(ParkStamps {
@@ -91,10 +110,11 @@ impl TcpRelayState {
                 pruned: Instant::now(),
             }),
             authorizer,
+            session_log,
         })
     }
 
-    fn park(&self, rk: RoutingHash, conn: TcpStream) {
+    fn park(&self, rk: RoutingHash, conn: TcpStream, source: SocketAddr, cert_hash: CertHash) {
         let mut map = self.parked.lock().unwrap();
         let q = map.entry(rk).or_default();
         while q.len() >= MAX_PARKED {
@@ -103,18 +123,20 @@ impl TcpRelayState {
         q.push_back(Parked {
             conn,
             at: Instant::now(),
+            source,
+            cert_hash,
         });
     }
 
     /// Pop a *fresh* parked connection for `rk`, discarding any that expired
     /// and any its sharer has closed: after a sharer restarts, what its old
     /// process parked is still here, ahead of what the new one parks.
-    fn take_fresh(&self, rk: &RoutingHash) -> Option<TcpStream> {
+    fn take_fresh(&self, rk: &RoutingHash) -> Option<Parked> {
         let mut map = self.parked.lock().unwrap();
         let q = map.get_mut(rk)?;
         while let Some(p) = q.pop_front() {
             if p.at.elapsed() < PARK_TTL && sharer_still_there(&p.conn) {
-                return Some(p.conn);
+                return Some(p);
             }
             // else: stale, or closed — discard and keep looking
         }
@@ -303,7 +325,7 @@ async fn handle_conn(mut conn: TcpStream, source: SocketAddr, state: Arc<TcpRela
             }
             debug!("tcp park rh {} from {source}", hex(&rk[..4]));
             // Park the connection; it lives in the queue until a client pops it.
-            state.park(rk, conn);
+            state.park(rk, conn, source, reg.cert_hash);
         }
         Preamble::Connect(rk) => {
             debug!("tcp CONNECT rh {}", hex(&rk[..4]));
@@ -324,15 +346,95 @@ async fn handle_conn(mut conn: TcpStream, source: SocketAddr, state: Arc<TcpRela
                 );
                 return;
             };
+            let logged = state.session_log.as_ref().map(|log| LoggedSplice {
+                session: log.open_session(&rk, &sharer.cert_hash, source, sharer.source),
+                log: log.clone(),
+            });
+            let session = logged.as_ref().map(|l| l.session.clone());
             // Blind 1:1 splice — the E2E TLS runs A<->B through here; the relay
             // sees only ciphertext.
-            match tokio::io::copy_bidirectional(&mut conn, &mut sharer).await {
+            let done = tokio::io::copy_bidirectional(
+                &mut Counted {
+                    conn: &mut conn,
+                    session: session.clone(),
+                    from_client: true,
+                },
+                &mut Counted {
+                    conn: &mut sharer.conn,
+                    session,
+                    from_client: false,
+                },
+            )
+            .await;
+            if let Some(l) = &logged {
+                l.log
+                    .close_session(&l.session, if done.is_ok() { "closed" } else { "error" });
+            }
+            match done {
                 Ok((c2s, s2c)) => {
                     debug!("tcp splice done rh {}: c2s={c2s} s2c={s2c}", hex(&rk[..4]))
                 }
                 Err(e) => debug!("tcp splice ended rh {}: {e}", hex(&rk[..4])),
             }
         }
+    }
+}
+
+/// A splice's session in the log. Dropped with the splice still running (the
+/// relay is stopping), it closes the session as `shutdown`; one already
+/// closed stays as it is.
+struct LoggedSplice {
+    log: SessionLog,
+    session: Arc<SessionState>,
+}
+
+impl Drop for LoggedSplice {
+    fn drop(&mut self) {
+        self.log.close_session(&self.session, "shutdown");
+    }
+}
+
+/// One end of a splice, counting what is read from it as it is read: the
+/// copy itself says how much it moved only when both ends finish cleanly.
+struct Counted<'a> {
+    conn: &'a mut TcpStream,
+    session: Option<Arc<SessionState>>,
+    from_client: bool,
+}
+
+impl AsyncRead for Counted<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut *self.conn).poll_read(cx, buf);
+        let read = buf.filled().len() - before;
+        if read > 0
+            && let Some(session) = &self.session
+        {
+            session.add_stream(self.from_client, read as u64);
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Counted<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.conn).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.conn).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.conn).poll_shutdown(cx)
     }
 }
 
@@ -375,6 +477,101 @@ mod tests {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(preamble).await.unwrap();
         s
+    }
+
+    /// The log's one session, once `reason` has closed it: device, client,
+    /// sharer, bytes each way, packets.
+    async fn logged(
+        path: &std::path::Path,
+        reason: &str,
+    ) -> (String, String, String, i64, i64, i64) {
+        for _ in 0..200 {
+            if let Ok(db) = rusqlite::Connection::open(path)
+                && let Ok(row) = db.query_row(
+                    "SELECT cert_hash, client_addr, sharer_addr, bytes_c2s, bytes_s2c,
+                            pkts_c2s + pkts_s2c
+                     FROM sessions WHERE end_reason = ?1 AND end_ms >= start_ms",
+                    [reason],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+            {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no session closed as {reason} within 5s");
+    }
+
+    /// Splice a client to a parked sharer on a relay with a session log, 3
+    /// bytes one way and 5 the other, end it with `end`, and check its row.
+    async fn a_splice_is_logged(reason: &str, end: impl FnOnce(TcpStream, TcpStream)) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite");
+        let mut cfg = crate::sessionlog::SessionLogConfig::at(&path);
+        cfg.flush_interval = Duration::from_millis(20);
+        let log = SessionLog::open(cfg).unwrap();
+        let state = TcpRelayState::with_authorizer_and_log(Arc::new(authz::Open), Some(log));
+        let addr = start_with(state.clone()).await;
+
+        let mut sig = signer();
+        let rk = sig.routing_hash();
+        let preamble = sig.park_preamble(&[]);
+        let mut sharer = park(addr, &preamble).await;
+        assert_eq!(wait_parked(&state, 1).await, 1);
+        let mut client = park(addr, &tcp::build_connect(&rk)).await;
+        client.write_all(b"abc").await.unwrap();
+        let mut buf = [0u8; 5];
+        sharer.read_exact(&mut buf[..3]).await.unwrap();
+        sharer.write_all(b"fives").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        let from = (
+            client.local_addr().unwrap().to_string(),
+            sharer.local_addr().unwrap().to_string(),
+        );
+        end(client, sharer);
+
+        let (device, client, sharer, c2s, s2c, packets) = logged(&path, reason).await;
+        let Preamble::Park { signed, .. } =
+            tcp::read_preamble(&mut &preamble[..], PREAMBLE_TIMEOUT)
+                .await
+                .unwrap()
+        else {
+            panic!("a park preamble")
+        };
+        let (reg, _) = protocol::parse_signed(&signed).unwrap();
+        assert_eq!(device, hex(&reg.verify(PARK_SIG_DOMAIN).unwrap().cert_hash));
+        assert_eq!((client, sharer), from);
+        assert_eq!((c2s, s2c, packets), (3, 5, 0));
+    }
+
+    #[tokio::test]
+    async fn a_finished_splice_is_in_the_session_log() {
+        a_splice_is_logged("closed", |client, sharer| drop((client, sharer))).await;
+    }
+
+    #[tokio::test]
+    async fn a_reset_splice_is_in_the_session_log_with_its_bytes() {
+        a_splice_is_logged("error", |client, sharer| {
+            // Closed with a zero linger, a socket sends a reset.
+            let socket = socket2::SockRef::from(&client);
+            socket.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(client);
+            // The sharer's end stays open meanwhile.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(sharer);
+            });
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -509,7 +706,7 @@ mod tests {
         let sharer = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (conn, _) = listener.accept().await.unwrap();
+        let (conn, source) = listener.accept().await.unwrap();
         drop(sharer);
         for _ in 0..40 {
             if !sharer_still_there(&conn) {
@@ -519,7 +716,7 @@ mod tests {
         }
         assert!(!sharer_still_there(&conn), "the close never arrived");
         let rk = [0x55u8; 20];
-        state.park(rk, conn);
+        state.park(rk, conn, source, [0; 20]);
 
         tokio::spawn(serve_tcp_sweeping(
             listener,

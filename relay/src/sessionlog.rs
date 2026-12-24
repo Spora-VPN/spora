@@ -113,6 +113,17 @@ impl SessionState {
         self.pkts_s2c.fetch_add(1, Ordering::Relaxed);
         self.bytes_s2c.fetch_add(bytes, Ordering::Relaxed);
     }
+
+    /// Account `bytes` of a spliced TCP connection. A stream has no packets
+    /// to count: a TCP session's packet counts stay 0.
+    pub fn add_stream(&self, client_to_sharer: bool, bytes: u64) {
+        let total = if client_to_sharer {
+            &self.bytes_c2s
+        } else {
+            &self.bytes_s2c
+        };
+        total.fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 enum Ev {
@@ -209,7 +220,8 @@ impl SessionLog {
     }
 
     /// Close a session exactly once (idempotent). `reason` is `idle`,
-    /// `displaced`, or `shutdown`.
+    /// `displaced`, or `shutdown`; for a TCP splice `closed` (both ends
+    /// finished), `error` (an end was reset or lost), or `shutdown`.
     pub fn close_session(&self, st: &SessionState, reason: &'static str) {
         if st.closed.swap(true, Ordering::SeqCst) {
             return;

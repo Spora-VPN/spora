@@ -23,7 +23,9 @@ libc = "0.2"
 quinn = { workspace = true }
 # The congestion controller (transport/cc.rs) names `RttEstimator`, which quinn does not re-export.
 quinn-proto = { version = "0.11", default-features = false }
-rustls = { workspace = true }
+# aws_lc_rs: for the hybrid key exchange alone (kx.rs). ring stays the
+# provider of everything else, here and in every other crate.
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 rcgen = "0.13"
 ring = "0.17"
 # ring-accelerated: use ring's asm crypto (same backend as quinn/rustls) for the

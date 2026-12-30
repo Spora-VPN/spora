@@ -19,6 +19,7 @@ use futures_util::SinkExt;
 use tokio::net::UdpSocket as TokioUdp;
 
 use spora_core::e2e::{E2eSession, client_connect, client_endpoint};
+use spora_core::hello::ClientSide;
 use spora_core::identity::{RelayEndpoint, Token};
 use spora_core::{Config, FLOW_LOG_TARGET, Timings, share};
 
@@ -138,7 +139,8 @@ async fn flow_lines_use_the_flow_target() {
         conn: _conn,
         mut transport,
         signal: _signal,
-    } = client_connect(endpoint, relay_addr, &token.secret, true)
+        generation: _,
+    } = client_connect(endpoint, relay_addr, &ClientSide::of_token(&token))
         .await
         .expect("client_connect");
 

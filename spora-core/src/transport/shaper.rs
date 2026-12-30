@@ -17,9 +17,12 @@
 //!   per packet). No length change → no MTU cost. Closes the index-echo tell.
 //! - **msg1** (the only relay-read packet) — keep `routing_hash[0..20]` cleartext
 //!   so the dumb relay still routes, then an 8-byte per-packet nonce, a keystream
-//!   mask over the 52-byte body (idx_B + NNpsk0 msg1), and random pad. Re-rolled
-//!   on every retransmit. Closes the fixed-size and raw-ephemeral tells on the
-//!   first packet.
+//!   mask over the body (idx_B and the rest of the framed msg1: 52 bytes from a
+//!   client before hellos, more with a hello), and random pad. Re-rolled on
+//!   every retransmit. Closes the fixed-size and raw-ephemeral tells on the
+//!   first packet. The pad carries no length: the receiver gets the body with
+//!   the pad after it, unmasked into noise, and the framing takes the message
+//!   by its own length.
 //!
 //! `deobfuscate` is TOTAL: it never panics on arbitrary or truncated input (it is
 //! inserted upstream of the framing's length gates, so a short crafted packet
@@ -56,14 +59,19 @@ const DATA_MASKABLE_MIN: usize = NONCE_HI;
 
 /// Per-packet nonce length on the msg1 handshake transform.
 const MSG1_NONCE: usize = 8;
-/// Fixed framed msg1 length: routing_hash(20) + idx_B(4) + NNpsk0 msg1(48).
-const MSG1_FRAMED_LEN: usize = ROUTING_HASH_LEN + 4 + 48;
-/// Masked body of msg1 — everything after the cleartext routing_hash.
-const MSG1_BODY: usize = MSG1_FRAMED_LEN - ROUTING_HASH_LEN;
+/// The least a framed msg1 is, and all of one from a client before hellos:
+/// routing_hash(20) + idx_B(4) + NNpsk0 msg1(48).
+const MSG1_FRAMED_MIN: usize = ROUTING_HASH_LEN + 4 + 48;
+/// Masked body of that msg1 — everything after the cleartext routing_hash.
+const MSG1_BODY_MIN: usize = MSG1_FRAMED_MIN - ROUTING_HASH_LEN;
+/// The most of a shaped msg1 the receiver unmasks (body and pad alike); what
+/// a datagram carries past it is dropped. Bounds the work a datagram with
+/// our routing_hash on it can ask for (one HMAC per 32 bytes).
+const MSG1_BODY_MAX: usize = 2048;
 /// Max random pad appended to a shaped msg1, spreading it out of the fixed size.
 const MSG1_PAD_MAX: usize = 256;
 /// Smallest shaped msg1 the receiver will parse: routing_hash + nonce + body.
-const MSG1_WIRE_MIN: usize = ROUTING_HASH_LEN + MSG1_NONCE + MSG1_BODY;
+const MSG1_WIRE_MIN: usize = ROUTING_HASH_LEN + MSG1_NONCE + MSG1_BODY_MIN;
 
 /// A reversible, keyed, per-datagram wire transform applied outside the Noise
 /// framing. Send/receive halves share one instance (`Arc`), keyed per identity.
@@ -147,22 +155,21 @@ impl ScrambleV1 {
 impl Shaper for ScrambleV1 {
     fn obfuscate(&self, framed: &[u8], is_first: bool) -> Vec<u8> {
         if is_first {
-            // msg1: routing_hash(20) | nonce(8) | mask(body[52]) | pad.
-            debug_assert_eq!(
-                framed.len(),
-                MSG1_FRAMED_LEN,
+            // msg1: routing_hash(20) | nonce(8) | mask(body) | pad.
+            debug_assert!(
+                framed.len() >= MSG1_FRAMED_MIN && framed.len() - ROUTING_HASH_LEN <= MSG1_BODY_MAX,
                 "shaped msg1 must be framed msg1"
             );
             let nonce: [u8; MSG1_NONCE] = rand::random();
-            let ks = self.msg1_keystream(&nonce, MSG1_BODY);
-            let mut out = Vec::with_capacity(MSG1_WIRE_MIN + MSG1_PAD_MAX);
+            let ks = self.msg1_keystream(&nonce, framed.len() - ROUTING_HASH_LEN);
+            let mut out = Vec::with_capacity(MSG1_NONCE + framed.len() + MSG1_PAD_MAX);
             out.extend_from_slice(&framed[..ROUTING_HASH_LEN]);
             out.extend_from_slice(&nonce);
             for (b, k) in framed[ROUTING_HASH_LEN..].iter().zip(ks.iter()) {
                 out.push(b ^ k);
             }
-            // Random-length, random-byte pad — the receiver ignores it (the real
-            // body length is fixed), so it needs no wire length field.
+            // Random-length, random-byte pad — it needs no wire length field:
+            // the framing knows where its message ends and ignores the rest.
             let pad_len = (rand::random::<u16>() as usize) % (MSG1_PAD_MAX + 1);
             let base = out.len();
             out.resize(base + pad_len, 0);
@@ -185,9 +192,12 @@ impl Shaper for ScrambleV1 {
                 return None;
             }
             let nonce = &wire[ROUTING_HASH_LEN..ROUTING_HASH_LEN + MSG1_NONCE];
-            let body = &wire[ROUTING_HASH_LEN + MSG1_NONCE..MSG1_WIRE_MIN];
-            let ks = self.msg1_keystream(nonce, MSG1_BODY);
-            let mut out = Vec::with_capacity(MSG1_FRAMED_LEN);
+            // The body and whatever pad follows it: only the framing can
+            // tell where one ends.
+            let body = &wire[ROUTING_HASH_LEN + MSG1_NONCE..];
+            let body = &body[..body.len().min(MSG1_BODY_MAX)];
+            let ks = self.msg1_keystream(nonce, body.len());
+            let mut out = Vec::with_capacity(ROUTING_HASH_LEN + body.len());
             out.extend_from_slice(&wire[..ROUTING_HASH_LEN]);
             for (b, k) in body.iter().zip(ks.iter()) {
                 out.push(b ^ k);
@@ -262,7 +272,14 @@ mod tests {
     #[test]
     fn msg1_round_trips_keeps_routing_hash_and_varies() {
         let s = shaper();
-        let mut framed = vec![0u8; MSG1_FRAMED_LEN];
+        // A msg1 from before hellos, and a longer one with a hello.
+        for len in [MSG1_FRAMED_MIN, MSG1_FRAMED_MIN + 2 + 5] {
+            msg1_round_trip(&s, len);
+        }
+    }
+
+    fn msg1_round_trip(s: &ScrambleV1, len: usize) {
+        let mut framed = vec![0u8; len];
         framed[..ROUTING_HASH_LEN].copy_from_slice(&rk());
         for (i, b) in framed[ROUTING_HASH_LEN..].iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(3).wrapping_add(1);
@@ -281,16 +298,26 @@ mod tests {
         // Fresh nonce + pad each call -> different wire bytes and (usually) length.
         assert_ne!(w1, w2, "retransmits differ (fresh nonce/pad)");
         assert_ne!(
-            &w1[ROUTING_HASH_LEN + MSG1_NONCE..MSG1_WIRE_MIN],
+            &w1[ROUTING_HASH_LEN + MSG1_NONCE..MSG1_NONCE + len],
             &framed[ROUTING_HASH_LEN..],
             "body is masked"
         );
-        assert_eq!(
-            s.deobfuscate(&w1).unwrap(),
-            framed,
-            "round-trips to the exact framed msg1"
-        );
-        assert_eq!(s.deobfuscate(&w2).unwrap(), framed);
+        // The framed msg1 comes back, with the pad (as noise) after it.
+        for w in [&w1, &w2] {
+            let back = s.deobfuscate(w).unwrap();
+            assert_eq!(&back[..len], &framed[..], "round-trips to the framed msg1");
+            assert_eq!(back.len(), w.len() - MSG1_NONCE);
+        }
+    }
+
+    /// A datagram far longer than any msg1 costs a bounded unmasking.
+    #[test]
+    fn an_oversized_msg1_is_cut_not_unmasked_whole() {
+        let s = shaper();
+        let mut wire = vec![0x5au8; 60_000];
+        wire[..ROUTING_HASH_LEN].copy_from_slice(&rk());
+        let back = s.deobfuscate(&wire).unwrap();
+        assert_eq!(back.len(), ROUTING_HASH_LEN + MSG1_BODY_MAX);
     }
 
     #[test]

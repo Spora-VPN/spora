@@ -8,16 +8,38 @@ fn token(relays: Vec<RelayEndpoint>) -> Token {
     Token {
         cert_hash: [0x42u8; CERT_HASH_LEN],
         share_id: [0x17u8; SHARE_ID_LEN],
-        secret: [0x99u8; SECRET_LEN],
+        secret: Secret::from_slice(&[0x99u8; Secret::LEN]).unwrap(),
+        floor: GENERATION,
         relays,
     }
 }
 
+/// A link from before version 2: a 16-byte secret, no floor.
+fn token_v1(relays: Vec<RelayEndpoint>) -> Token {
+    Token {
+        secret: Secret::from_slice(&[0x99u8; Secret::LEGACY_LEN]).unwrap(),
+        floor: 0,
+        ..token(relays)
+    }
+}
+
+/// The blob of a link of `version`, zero in all but the version byte and (in
+/// a version 2 link, which always has one) the floor.
 fn blob_b64(version: u8) -> String {
-    let mut blob = [0u8; TOKEN_BLOB_LEN];
+    let len = if version == URL_VERSION_1 {
+        TOKEN_BLOB_LEN_1
+    } else {
+        TOKEN_BLOB_LEN_2
+    };
+    let mut blob = vec![0u8; len];
     blob[0] = version;
+    if version == URL_VERSION_2 {
+        blob[1] = GENERATION;
+    }
     URL_SAFE_NO_PAD.encode(blob)
 }
+
+const URL_VERSION: u8 = URL_VERSION_2;
 
 #[test]
 fn token_url_round_trip() {
@@ -27,7 +49,7 @@ fn token_url_round_trip() {
     assert_eq!(parsed, token);
     assert!(url.as_str().starts_with("https://spora.to/s/"));
     let blob = url.path().strip_prefix(URL_PATH_PREFIX).unwrap();
-    assert_eq!(blob.len(), 60, "45 bytes, 60 base64url chars");
+    assert_eq!(blob.len(), 83, "62 bytes, 83 base64url chars");
     assert!(
         url.as_str().ends_with("?r=relay.spora.dev:443"),
         "got {url}"
@@ -92,7 +114,8 @@ fn shares_of_one_device_differ_in_id_secret_and_routing_hash() {
     assert_ne!(a.secret, b.secret);
     assert_ne!(a.routing_hash(), b.routing_hash());
     assert_ne!(a.url(), b.url());
-    assert!(a.secret.iter().any(|&x| x != 0));
+    assert!(a.secret.as_bytes().iter().any(|&x| x != 0));
+    assert_eq!(a.secret.as_bytes().len(), Secret::LEN);
 }
 
 #[test]
@@ -153,7 +176,7 @@ fn share_blob_rejects_unknown_versions_garbage_and_trailing_bytes() {
         assert!(Share::from_blob(&blob[..cut]).is_err(), "cut at {cut}");
     }
     // A huge length field is an error, never an overflow.
-    let mut huge = blob[..5 + 20 + 8 + 16].to_vec();
+    let mut huge = blob[..5 + 20 + 8 + 1 + 32].to_vec();
     huge.extend_from_slice(&1u16.to_be_bytes());
     huge.extend_from_slice(&u16::MAX.to_be_bytes());
     assert!(Share::from_blob(&huge).unwrap_err().contains("truncated"));
@@ -342,15 +365,145 @@ fn from_url_rejects_malformed_bracketed_literal() {
 
 #[test]
 fn from_url_rejects_old_links_and_unknown_versions() {
-    // A pre-share-id link: 36 bytes.
+    // A pre-share-id link: 36 bytes, no version byte.
     let old = URL_SAFE_NO_PAD.encode([0u8; 36]);
     let bad = Url::parse(&format!("https://spora.to/s/{old}?r=h:1")).unwrap();
     let err = Token::from_url(&bad).unwrap_err();
-    assert!(err.contains("45"), "got: {}", err);
+    assert!(err.contains("older Spora"), "got: {}", err);
+    assert!(!err.contains(TOO_NEW), "got: {}", err);
 
+    // A version this build has not heard of: the app is what is old.
     let bad = Url::parse(&format!("https://spora.to/s/{}?r=h:1", blob_b64(7))).unwrap();
     let err = Token::from_url(&bad).unwrap_err();
-    assert!(err.contains("version"), "got: {}", err);
+    assert!(
+        err.contains("version") && err.contains(TOO_NEW),
+        "got: {}",
+        err
+    );
+
+    // A known version at the wrong length is a mangled link, not a new one.
+    for (version, len) in [(URL_VERSION_1, TOKEN_BLOB_LEN_2), (URL_VERSION_2, 61)] {
+        let mut blob = vec![0u8; len];
+        blob[0] = version;
+        let bad = Url::parse(&format!(
+            "https://spora.to/s/{}?r=h:1",
+            URL_SAFE_NO_PAD.encode(blob)
+        ))
+        .unwrap();
+        let err = Token::from_url(&bad).unwrap_err();
+        assert!(
+            err.contains("bytes") && !err.contains(TOO_NEW),
+            "got: {}",
+            err
+        );
+    }
+}
+
+/// Links made before version 2 keep working, and keep their form: a share
+/// that had a 16-byte secret prints the 60 characters it always did.
+#[test]
+fn a_version_1_link_round_trips_unchanged() {
+    let token = token_v1(vec![relay("relay.spora.dev", 443)]);
+    let url = token.to_url();
+    let blob = url.path().strip_prefix(URL_PATH_PREFIX).unwrap();
+    assert_eq!(blob.len(), 60, "45 bytes, 60 base64url chars");
+    let bytes = URL_SAFE_NO_PAD.decode(blob).unwrap();
+    assert_eq!(bytes[0], URL_VERSION_1);
+    assert_eq!(&bytes[1..21], &[0x42u8; CERT_HASH_LEN]);
+    assert_eq!(&bytes[21..29], &[0x17u8; SHARE_ID_LEN]);
+    assert_eq!(&bytes[29..], &[0x99u8; 16]);
+
+    let parsed = Token::from_url(&url).unwrap();
+    assert_eq!(parsed, token);
+    assert_eq!(parsed.floor, 0);
+    assert!(parsed.secret.is_legacy());
+    // Whatever the link's age, this build holds the sharer to hellos.
+    assert_eq!(parsed.required_generation(), 1);
+}
+
+#[test]
+fn a_version_2_link_carries_the_floor_and_a_32_byte_secret() {
+    let token = token(vec![relay("h", 1)]);
+    let url = token.to_url();
+    let bytes = URL_SAFE_NO_PAD
+        .decode(url.path().strip_prefix(URL_PATH_PREFIX).unwrap())
+        .unwrap();
+    assert_eq!(bytes.len(), TOKEN_BLOB_LEN_2);
+    assert_eq!(bytes[0], URL_VERSION_2);
+    assert_eq!(bytes[1], GENERATION, "the floor");
+    assert_eq!(&bytes[2..22], &[0x42u8; CERT_HASH_LEN]);
+    assert_eq!(&bytes[22..30], &[0x17u8; SHARE_ID_LEN]);
+    assert_eq!(&bytes[30..], &[0x99u8; 32]);
+    assert_eq!(
+        Token::from_url(&url).unwrap().required_generation(),
+        GENERATION
+    );
+}
+
+/// A link whose floor is above what this build speaks is refused before any
+/// dial, in words a platform can tell from a broken link.
+#[test]
+fn a_link_with_a_higher_floor_says_the_app_is_too_old() {
+    let mut blob = vec![0u8; TOKEN_BLOB_LEN_2];
+    blob[0] = URL_VERSION_2;
+    blob[1] = GENERATION + 1;
+    let url = Url::parse(&format!(
+        "https://spora.to/s/{}?r=h:1",
+        URL_SAFE_NO_PAD.encode(&blob)
+    ))
+    .unwrap();
+    let err = Token::from_url(&url).unwrap_err();
+    assert!(err.contains(TOO_NEW), "got: {err}");
+
+    // A version 2 link always has a floor.
+    blob[1] = 0;
+    let url = Url::parse(&format!(
+        "https://spora.to/s/{}?r=h:1",
+        URL_SAFE_NO_PAD.encode(&blob)
+    ))
+    .unwrap();
+    let err = Token::from_url(&url).unwrap_err();
+    assert!(
+        err.contains("floor") && !err.contains(TOO_NEW),
+        "got: {err}"
+    );
+}
+
+/// A share stored before version 2 reads back as it was and is stored again
+/// in the layout an older build reads; a new share is not readable by one.
+#[test]
+fn a_stored_share_keeps_its_version() {
+    let device = DeviceIdentity::generate();
+    let old = Share::new_legacy(&device, vec![RelayEntry::open(relay("h", 1))]).unwrap();
+    let blob = old.to_blob();
+    assert_eq!(blob[4], SHARE_VERSION_1);
+    assert_eq!(blob.len(), 4 + 1 + 20 + 8 + 16 + 2 + (2 + 3 + 1));
+    let back = Share::from_blob(&blob).unwrap();
+    assert_eq!(back, old);
+    assert_eq!(back.floor, 0);
+    assert_eq!(back.to_blob(), blob);
+    assert_eq!(back.url().path().len(), URL_PATH_PREFIX.len() + 60);
+    let identity = ShareIdentity::new(&device, &back).unwrap();
+    assert!(identity.accepts_legacy_clients());
+
+    let new = Share::open(&device, vec![relay("h", 1)]).unwrap();
+    let blob = new.to_blob();
+    assert_eq!(blob[4], SHARE_VERSION_2);
+    assert_eq!(new.floor, GENERATION);
+    assert_eq!(new.url().path().len(), URL_PATH_PREFIX.len() + 83);
+    assert!(
+        !ShareIdentity::new(&device, &new)
+            .unwrap()
+            .accepts_legacy_clients()
+    );
+
+    // A share a newer build stored: version or floor above ours.
+    let mut newer = blob.clone();
+    newer[4] = SHARE_VERSION_2 + 1;
+    assert!(Share::from_blob(&newer).unwrap_err().contains(TOO_NEW));
+    let mut floored = blob.clone();
+    floored[4 + 1 + 20 + 8] = GENERATION + 1;
+    assert!(Share::from_blob(&floored).unwrap_err().contains(TOO_NEW));
 }
 
 #[test]

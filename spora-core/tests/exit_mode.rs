@@ -9,6 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::UdpSocket as TokioUdp;
 
 use spora_core::e2e::{E2eSession, client_connect, client_endpoint};
+use spora_core::hello::ClientSide;
 use spora_core::identity::Token;
 use spora_core::{Config, ExitMode, SessionHandler, Timings, share};
 
@@ -81,7 +82,8 @@ async fn custom_exit_mode_pumps_packets() {
         conn: _conn,
         transport,
         signal: _signal,
-    } = client_connect(endpoint, relay_addr, &token.secret, true)
+        generation: _,
+    } = client_connect(endpoint, relay_addr, &ClientSide::of_token(&token))
         .await
         .expect("client_connect");
     let (mut sink, mut stream) = transport.split();

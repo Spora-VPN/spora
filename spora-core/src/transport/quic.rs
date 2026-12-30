@@ -728,10 +728,14 @@ mod tests {
         const ALPN: &[u8] = b"frag-test";
         let (cert, key, _fp) = generate_self_signed_cert();
 
-        let mut sc = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
+        let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
         sc.alpn_protocols = vec![ALPN.to_vec()];
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(sc).unwrap(),

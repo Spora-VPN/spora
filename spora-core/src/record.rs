@@ -164,6 +164,35 @@ vocabulary! {
 }
 
 vocabulary! {
+    /// The key exchange a session's keys came from.
+    KeyExchange, fallback = Unknown, {
+        /// TLS with X25519 alone: what a client from before protocol
+        /// generation 1 negotiates.
+        X25519 => "x25519",
+        /// TLS with the hybrid of X25519 and ML-KEM-768.
+        X25519MlKem768 => "x25519mlkem768",
+        /// nz: Noise NNpsk0 over X25519, the share's secret mixed in first.
+        NoisePsk25519 => "nnpsk0_25519",
+        Unknown => "unknown",
+    }
+}
+
+impl KeyExchange {
+    /// The key exchange behind a session of `carrier` that runs at protocol
+    /// `generation`: on the TLS carriers a hello stands for the hybrid (both
+    /// ends offer it first and their proofs cover what was chosen), and a
+    /// client from before hellos has X25519 alone.
+    pub fn of_session(carrier: Carrier, generation: u8) -> Self {
+        match (carrier, generation) {
+            (Carrier::NoiseUdp, _) => KeyExchange::NoisePsk25519,
+            (Carrier::Quic | Carrier::TcpTls, 0) => KeyExchange::X25519,
+            (Carrier::Quic | Carrier::TcpTls, _) => KeyExchange::X25519MlKem768,
+            (Carrier::Unknown, _) => KeyExchange::Unknown,
+        }
+    }
+}
+
+vocabulary! {
     /// What was attempted. One kind per distinguishable piece of machinery —
     /// if two things can fail for different reasons, they are two kinds.
     StepKind, fallback = Unknown, {
@@ -287,6 +316,10 @@ vocabulary! {
         NoRelays => "no_relays",
         /// The share URL is not a usable token.
         BadToken => "bad_token",
+        /// The share URL was made by a newer Spora than this one (a link
+        /// version it does not read, or a protocol floor above its own
+        /// generation): this end needs an update.
+        TokenTooNew => "token_too_new",
         /// Configuration that cannot work (contradictory or incomplete).
         Misconfigured => "misconfigured",
 
@@ -340,6 +373,13 @@ vocabulary! {
         AuthRejected => "auth_rejected",
         /// Authentication was never answered.
         AuthTimeout => "auth_timeout",
+        /// The far end did not prove that it holds the link's secret: it is
+        /// not the sharer, or something sits in the middle.
+        ProofMismatch => "proof_mismatch",
+        /// The far end speaks an older protocol generation than this end
+        /// lets it (a sharer from before hellos, or one under the link's
+        /// floor): its Spora needs an update.
+        PeerOutdated => "peer_outdated",
 
         // -- staying alive -----------------------------------------------------
         /// Nothing arrived for long enough that the session was reaped.
@@ -644,6 +684,19 @@ impl Fault {
             C::TimedOut => Reason::IdleTimeout,
             C::VersionMismatch => Reason::VersionMismatch,
             C::ApplicationClosed(_) => Reason::PeerClosed,
+            // No key exchange in common, as the far end says it or as this
+            // end found it: one of the two is a Spora from before protocol
+            // generation 1 (see `kx`).
+            C::ConnectionClosed(c)
+                if handshake && u64::from(c.error_code) == crate::kx::QUIC_HANDSHAKE_FAILURE =>
+            {
+                Reason::PeerOutdated
+            }
+            C::TransportError(te)
+                if handshake && u64::from(te.code) == crate::kx::QUIC_HANDSHAKE_FAILURE =>
+            {
+                Reason::PeerOutdated
+            }
             C::ConnectionClosed(_) => Reason::HandshakeRejected,
             C::TransportError(te) => {
                 // A TLS alert arrives as a CRYPTO_ERROR transport code; the
@@ -849,6 +902,15 @@ pub struct Step {
     pub carrier: Option<Carrier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathKind>,
+    /// `session_up` and `path_swap` steps: the protocol generation the
+    /// session runs at (`spora_core::identity::GENERATION`; 0 = a client
+    /// from before hellos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#gen: Option<u8>,
+    /// `session_up` and `path_swap` steps: the key exchange the path's keys
+    /// came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx: Option<KeyExchange>,
     /// `relay_dial` steps: how long after the attempt began the far end's
     /// first answer arrived (a QUIC attempt's first flight from the share,
     /// read), in milliseconds. Absent when nothing answered, and on
@@ -1604,6 +1666,8 @@ impl Recorder {
             started: false,
             carrier: None,
             path: None,
+            generation: None,
+            kx: None,
             answer_ms: None,
             route_src: None,
             via: None,
@@ -2190,6 +2254,8 @@ pub struct StepHandle {
     started: bool,
     carrier: Option<Carrier>,
     path: Option<PathKind>,
+    generation: Option<u8>,
+    kx: Option<KeyExchange>,
     answer_ms: Option<u64>,
     route_src: Option<RouteSource>,
     via: Option<String>,
@@ -2224,6 +2290,14 @@ impl StepHandle {
 
     pub fn path(mut self, path: PathKind) -> Self {
         self.path = Some(path);
+        self
+    }
+
+    /// The protocol generation and the key exchange of the session or path
+    /// this step brought up (`session_up`, `path_swap`).
+    pub fn secured(mut self, generation: u8, kx: KeyExchange) -> Self {
+        self.generation = Some(generation);
+        self.kx = Some(kx);
         self
     }
 
@@ -2306,6 +2380,8 @@ impl StepHandle {
             cycle: self.rec.cycle,
             carrier: self.carrier,
             path: self.path,
+            r#gen: self.generation,
+            kx: self.kx,
             answer_ms: self.answer_ms,
             route_src: self.route_src,
             via: self.via.clone(),

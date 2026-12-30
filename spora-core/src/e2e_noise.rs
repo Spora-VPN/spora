@@ -23,6 +23,13 @@
 //!   to *this* session's ephemerals, so the signature cannot be replayed into
 //!   another session. A URL/secret holder still cannot impersonate A.
 //!
+//! The hellos ([`crate::hello`]) ride the handshake: the client's body is the
+//! payload of its first handshake message (encrypted and authenticated under
+//! the PSK), the sharer's leads the cert-auth message ([`build_hello_auth`]).
+//! They carry no proof of the secret: the PSK is that proof, both ways. A
+//! client from before hellos sends an empty payload and is answered with the
+//! bare cert-auth, on a share that still serves such clients.
+//!
 //! The wire framing (relay-routing prefix, session indices, counter header
 //! protection, padding) lives in [`crate::transport::noise`]; this module is
 //! pure crypto over byte buffers so it can be exhaustively unit-tested.
@@ -35,7 +42,8 @@ use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 use rustls::pki_types::CertificateDer;
 
-use crate::identity::{CertHash, ROUTING_HASH_LEN, SECRET_LEN, ShareIdentity, cert_hash};
+use crate::hello::Hello;
+use crate::identity::{CertHash, ROUTING_HASH_LEN, Secret, ShareIdentity, cert_hash};
 use crate::record::{Fault, Reason};
 
 /// The Noise pattern. `NN` (no static keys) + `psk0` (secret mixed first). A's
@@ -57,14 +65,11 @@ pub(crate) const NOISE_HS_MAX: usize = 128;
 /// PSK = SHA-256(domain || routing_hash || secret). Both peers derive it: B from
 /// the URL (the routing hash derived from its cert hash and share id), A from
 /// its own [`ShareIdentity`].
-pub(crate) fn derive_psk(
-    routing_hash: &[u8; ROUTING_HASH_LEN],
-    secret: &[u8; SECRET_LEN],
-) -> [u8; 32] {
+pub(crate) fn derive_psk(routing_hash: &[u8; ROUTING_HASH_LEN], secret: &Secret) -> [u8; 32] {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(PSK_DOMAIN);
     ctx.update(routing_hash);
-    ctx.update(secret);
+    ctx.update(secret.as_bytes());
     let mut psk = [0u8; 32];
     psk.copy_from_slice(ctx.finish().as_ref());
     psk
@@ -86,7 +91,7 @@ pub(crate) struct NoiseHandshake {
 impl NoiseHandshake {
     fn build(
         routing_hash: &[u8; ROUTING_HASH_LEN],
-        secret: &[u8; SECRET_LEN],
+        secret: &Secret,
         initiator: bool,
     ) -> Result<Self, Fault> {
         let psk = derive_psk(routing_hash, secret);
@@ -111,7 +116,7 @@ impl NoiseHandshake {
     /// B side: dials the sharer.
     pub(crate) fn initiator(
         routing_hash: &[u8; ROUTING_HASH_LEN],
-        secret: &[u8; SECRET_LEN],
+        secret: &Secret,
     ) -> Result<Self, Fault> {
         Self::build(routing_hash, secret, true)
     }
@@ -132,8 +137,10 @@ impl NoiseHandshake {
         Ok(out)
     }
 
-    /// Read the next handshake message; returns the decrypted payload (empty for
-    /// our handshake messages). A wrong PSK makes this fail on the first message.
+    /// Read the next handshake message; returns the decrypted payload (the
+    /// client's hello body in its first message, empty from a client before
+    /// hellos and in the sharer's). A wrong PSK makes this fail on the first
+    /// message.
     pub(crate) fn read_message(&mut self, msg: &[u8]) -> Result<Vec<u8>, Fault> {
         let mut out = vec![0u8; msg.len().max(NOISE_HS_MAX)];
         let n = self
@@ -237,6 +244,45 @@ pub(crate) fn build_cert_auth(
     Ok(out)
 }
 
+/// What leads a cert-auth plaintext that carries the sharer's hello. The bare
+/// cert-auth starts with the cert's length, whose first byte is never this.
+const AUTH_HELLO_MARK: u8 = 0xFF;
+
+/// A's cert-auth plaintext for a client that said hello:
+/// `0xFF | hello_len(2, BE) | hello body | cert-auth` ([`build_cert_auth`]).
+pub(crate) fn build_hello_auth(
+    identity: &ShareIdentity,
+    handshake_hash: &[u8; 32],
+) -> Result<Vec<u8>, Fault> {
+    let body = Hello::ours().body();
+    let auth = build_cert_auth(identity, handshake_hash)?;
+    let mut out = Vec::with_capacity(3 + body.len() + auth.len());
+    out.push(AUTH_HELLO_MARK);
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&auth);
+    Ok(out)
+}
+
+/// B: split what [`build_hello_auth`] made into the sharer's hello and the
+/// cert-auth to verify. A bare cert-auth is what a sharer from before hellos
+/// answers with ([`Reason::PeerOutdated`]).
+pub(crate) fn split_hello_auth(auth: &[u8]) -> Result<(Hello, &[u8]), Fault> {
+    if auth.first() != Some(&AUTH_HELLO_MARK) {
+        return Err(Fault::new(
+            Reason::PeerOutdated,
+            "the sharer runs a Spora from before protocol generation 1 and needs an update",
+        ));
+    }
+    let truncated = || Fault::new(Reason::ProtocolViolation, "noise auth: truncated hello");
+    let len = match auth.get(1..3) {
+        Some(l) => u16::from_be_bytes([l[0], l[1]]) as usize,
+        None => return Err(truncated()),
+    };
+    let body = auth.get(3..3 + len).ok_or_else(truncated)?;
+    Ok((Hello::parse(body)?, &auth[3 + len..]))
+}
+
 /// Verify A's cert-auth plaintext against the pinned `expected` cert hash and
 /// the channel-binding `handshake_hash`. Confirms (1) the cert is the one the
 /// URL names (`SHA-256(cert)[..20] == expected`) and (2) the cert's key signed
@@ -290,7 +336,7 @@ mod tests {
     /// Drive a full B<->A handshake in memory and return both sessions.
     fn handshake_pair(
         rk: &[u8; ROUTING_HASH_LEN],
-        b_secret: &[u8; SECRET_LEN],
+        b_secret: &Secret,
         identity: &ShareIdentity,
     ) -> Result<(NoiseSession, NoiseSession), Fault> {
         let mut b = NoiseHandshake::initiator(rk, b_secret)?; // B: URL secret
@@ -336,7 +382,7 @@ mod tests {
         let rk = identity.routing_hash;
         // B dials with the wrong secret: the psk0 tag on msg1 won't verify, so A
         // rejects before any DH — never reaching msg2.
-        let wrong = [0xABu8; SECRET_LEN];
+        let wrong = Secret::generate();
         let err = match handshake_pair(&rk, &wrong, &identity) {
             Ok(_) => panic!("a wrong secret must not complete the handshake"),
             Err(e) => e,

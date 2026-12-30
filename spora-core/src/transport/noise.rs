@@ -11,7 +11,12 @@
 //!
 //! ```text
 //! handshake msg1 (B->A, the only relay-read packet):
-//!   routing_hash[20] | idx_B[4] | <noise NNpsk0 msg1>          (>= NZ_MSG1_MIN)
+//!   routing_hash[20] | idx_B[4] | len[2] | <noise NNpsk0 msg1>
+//!   (the noise message is `len` bytes; its payload is B's hello body)
+//! handshake msg1 from a client before hellos (served by a share as old):
+//!   routing_hash[20] | idx_B[4] | <noise NNpsk0 msg1, 48 bytes>  (NZ_MSG1_MIN)
+//!   (A tells the two by which one the noise message reads as; the shaper
+//!   leaves its padding after either)
 //! handshake msg2 (A->B, 5-tuple routed):
 //!   idx_B[4] | idx_A[4] | <noise NNpsk0 msg2>
 //! data / auth (either direction, 5-tuple routed):
@@ -60,9 +65,11 @@ use tokio::time::timeout;
 use super::frag::{fragment_ipv4, fragment_ipv6};
 use super::shaper::{SharedShaper, nz_shaper};
 use crate::e2e_noise::{
-    NOISE_TAG_LEN, NoiseHandshake, NoiseSession, build_cert_auth, verify_cert_auth,
+    NOISE_TAG_LEN, NoiseHandshake, NoiseSession, build_cert_auth, build_hello_auth,
+    split_hello_auth, verify_cert_auth,
 };
-use crate::identity::{CertHash, ROUTING_HASH_LEN, SECRET_LEN, ShareIdentity};
+use crate::hello::{ClientSide, Hello};
+use crate::identity::{CertHash, ROUTING_HASH_LEN, ShareIdentity};
 use crate::record::{Fault, Reason};
 
 /// In-band channel tags (inside the AEAD, invisible on the wire).
@@ -83,6 +90,10 @@ pub(crate) const DATA_MIN_LEN: usize = DATA_HEADER_LEN + 1 + NOISE_TAG_LEN;
 /// The relay recognises an nz handshake by a `routing_hash` prefix on a packet at
 /// least this long (routing_hash + idx + a full NNpsk0 msg1 = 20 + 4 + 48).
 pub(crate) const NZ_MSG1_MIN: usize = ROUTING_HASH_LEN + INDEX_LEN + 48;
+
+/// An NNpsk0 msg1 with an empty payload (the ephemeral key and the tag):
+/// all a client before hellos sends, and less than one with a hello is.
+const NOISE_MSG1_BARE: usize = 32 + NOISE_TAG_LEN;
 
 /// A handshake msg2's exact length: `idx_B | idx_A | NNpsk0 msg2` (A's
 /// ephemeral key + the tag of an empty payload). The cert-auth that follows
@@ -323,27 +334,29 @@ async fn recv_matching<F: Fn(&[u8]) -> bool>(
 // ---- handshake drivers ----------------------------------------------------
 
 /// Client (B) side: run the NNpsk0 handshake to the sharer (through the relay at
-/// `relay_addr`, or directly), verify A's cert-auth, and return the data-plane
-/// transport. B owns its socket, so it pumps it internally.
+/// `relay_addr`, or directly), verify A's cert-auth and read its hello, and
+/// return the data-plane transport. B owns its socket, so it pumps it
+/// internally.
 pub(crate) async fn noise_connect(
     socket: Arc<UdpSocket>,
     relay_addr: SocketAddr,
     cert_hash: &CertHash,
-    routing_hash: &[u8; ROUTING_HASH_LEN],
-    secret: &[u8; SECRET_LEN],
+    client: &ClientSide,
     hs_timeout: Duration,
     idle: Duration,
 ) -> Result<NoisePeerTransport, Fault> {
-    let shaper = nz_shaper(routing_hash, secret);
+    let routing_hash = &client.routing_hash;
+    let shaper = nz_shaper(routing_hash, client.secret.as_bytes());
     let (mut rx, pump) = spawn_socket_pump(socket.clone(), shaper.clone());
 
-    let mut hs = NoiseHandshake::initiator(routing_hash, secret)?;
+    let mut hs = NoiseHandshake::initiator(routing_hash, &client.secret)?;
     let idx_b: u32 = rand::random();
-    let noise_msg1 = hs.write_message(&[])?;
-    let mut msg1 = Vec::with_capacity(ROUTING_HASH_LEN + INDEX_LEN + noise_msg1.len());
-    msg1.extend_from_slice(routing_hash);
-    msg1.extend_from_slice(&idx_b.to_be_bytes());
-    msg1.extend_from_slice(&noise_msg1);
+    // The hello rides the first message, under the PSK.
+    let msg1 = frame_msg1(
+        routing_hash,
+        idx_b,
+        &hs.write_message(&Hello::ours().body())?,
+    );
     // Retransmit msg1 until msg2 arrives or hs_timeout elapses — a lost first
     // packet (a relay-registration race, or plain loss) must not fail the dial,
     // just as QUIC retransmits its Initial. msg2 is filtered by our idx_B echoed
@@ -446,9 +459,22 @@ pub(crate) async fn noise_connect(
             }
         }
     };
-    verify_cert_auth(&auth_pt, cert_hash, &session.handshake_hash)?;
+    // A sharer that knows hellos answers one with its own, ahead of the
+    // cert-auth; one from before them sends the cert-auth bare.
+    let (theirs, cert_auth) = split_hello_auth(&auth_pt)?;
+    verify_cert_auth(cert_auth, cert_hash, &session.handshake_hash)?;
+    if theirs.generation < client.required {
+        return Err(Fault::new(
+            Reason::PeerOutdated,
+            format!(
+                "the sharer speaks protocol generation {}, the link needs {}",
+                theirs.generation, client.required
+            ),
+        ));
+    }
 
     Ok(NoisePeerTransport::spawn(NoiseChannelInit {
+        generation: theirs.session_generation(),
         socket,
         peer_addr: relay_addr,
         session,
@@ -480,7 +506,7 @@ pub(crate) async fn noise_accept(
 ) -> Result<NoisePeerTransport, Fault> {
     // The caller's pump/dispatcher already deobfuscated incoming datagrams, so
     // `rx` carries clean framed bytes; this shaper is for our OUTGOING packets.
-    let shaper = nz_shaper(&identity.routing_hash, &identity.secret);
+    let shaper = nz_shaper(&identity.routing_hash, identity.secret.as_bytes());
     // Filter to our own msg1 (routing_hash prefix), skipping strays — on the
     // direct path the punched socket still carries in-flight punch markers.
     let (msg1, peer_addr) = recv_matching(&mut rx, hs_timeout, |d| {
@@ -493,8 +519,8 @@ pub(crate) async fn noise_accept(
             .unwrap(),
     );
 
-    let mut hs = NoiseHandshake::responder(identity)?;
-    hs.read_message(&msg1[ROUTING_HASH_LEN + INDEX_LEN..])?; // wrong secret fails here
+    // A wrong secret fails here.
+    let (mut hs, generation) = read_msg1(identity, &msg1[ROUTING_HASH_LEN + INDEX_LEN..])?;
     // The caller (the share-side dispatcher) assigns idx_a so it can route this
     // session's later data packets by their recv_index without a decrypt.
     let idx_a: u32 = local_index;
@@ -516,8 +542,13 @@ pub(crate) async fn noise_accept(
     let session = Arc::new(hs.into_session()?);
     let hp_key = derive_hp_key(&session.handshake_hash);
 
-    // cert-auth to B as transport message #0 (recv_index = B's index).
-    let auth = build_cert_auth(identity, &session.handshake_hash)?;
+    // cert-auth to B as transport message #0 (recv_index = B's index), led
+    // by our hello for a client that said one.
+    let auth = if generation == 0 {
+        build_cert_auth(identity, &session.handshake_hash)?
+    } else {
+        build_hello_auth(identity, &session.handshake_hash)?
+    };
     let auth_pkt = frame_data(&session, &hp_key, idx_b, 0, CH_AUTH, &auth)?;
     socket
         .send_to(&shaper.obfuscate(&auth_pkt, false), peer_addr)
@@ -525,6 +556,7 @@ pub(crate) async fn noise_accept(
         .map_err(|e| Fault::from_io(&e).context("nz send cert-auth"))?;
 
     Ok(NoisePeerTransport::spawn(NoiseChannelInit {
+        generation,
         socket,
         peer_addr,
         session,
@@ -544,6 +576,55 @@ pub(crate) async fn noise_accept(
             auth: auth_pkt,
         }),
     }))
+}
+
+/// B's framed msg1: the noise message, which carries the hello, behind its
+/// length.
+fn frame_msg1(routing_hash: &[u8; ROUTING_HASH_LEN], idx_b: u32, noise_msg1: &[u8]) -> Vec<u8> {
+    let mut msg1 = Vec::with_capacity(ROUTING_HASH_LEN + INDEX_LEN + 2 + noise_msg1.len());
+    msg1.extend_from_slice(routing_hash);
+    msg1.extend_from_slice(&idx_b.to_be_bytes());
+    msg1.extend_from_slice(&(noise_msg1.len() as u16).to_be_bytes());
+    msg1.extend_from_slice(noise_msg1);
+    msg1
+}
+
+/// A: read B's msg1 from what follows `idx_B` (the shaper's padding still
+/// after it) into a handshake, and say which protocol generation the
+/// session runs at.
+///
+/// A msg1 with a hello is `len | noise message`, one from a client before
+/// hellos the bare 48-byte noise message. Nothing marks which this is (every
+/// byte of either looks random), so the noise message itself decides: its
+/// tag verifies under the secret only when read as what it is. The hello
+/// form is tried first; the other only on a share from before hellos, which
+/// is the only kind such a client has a link to.
+fn read_msg1(identity: &ShareIdentity, after_idx: &[u8]) -> Result<(NoiseHandshake, u8), Fault> {
+    let with_hello = after_idx
+        .get(..2)
+        .map(|l| u16::from_be_bytes([l[0], l[1]]) as usize)
+        .filter(|&len| len > NOISE_MSG1_BARE)
+        .and_then(|len| after_idx.get(2..2 + len));
+    let refused = match with_hello {
+        Some(noise_msg1) => {
+            let mut hs = NoiseHandshake::responder(identity)?;
+            match hs.read_message(noise_msg1) {
+                Ok(said) => {
+                    let generation = Hello::parse(&said)?.session_generation();
+                    return Ok((hs, generation));
+                }
+                Err(e) => e,
+            }
+        }
+        None => Fault::new(Reason::CryptoError, "nz: msg1 carries no hello"),
+    };
+    if !identity.accepts_legacy_clients() {
+        return Err(refused);
+    }
+    let mut hs = NoiseHandshake::responder(identity)?;
+    let bare = after_idx.get(..NOISE_MSG1_BARE).ok_or(refused)?;
+    hs.read_message(bare)?;
+    Ok((hs, 0))
 }
 
 /// What A sent to finish a handshake, kept to send again: B repeats msg1
@@ -571,6 +652,7 @@ impl HandshakeResend {
 // ---- transport ------------------------------------------------------------
 
 struct NoiseChannelInit {
+    generation: u8,
     socket: Arc<UdpSocket>,
     peer_addr: SocketAddr,
     session: Arc<NoiseSession>,
@@ -589,6 +671,9 @@ struct NoiseChannelInit {
 
 /// A `Transport` carrying tunnel IP packets as Noise datagrams over UDP.
 pub(crate) struct NoisePeerTransport {
+    /// The protocol generation the two ends run this session at
+    /// ([`crate::identity::GENERATION`]; 0 = a client from before hellos).
+    generation: u8,
     socket: Arc<UdpSocket>,
     peer_addr: SocketAddr,
     session: Arc<NoiseSession>,
@@ -613,6 +698,7 @@ pub(crate) struct NoisePeerTransport {
 impl NoisePeerTransport {
     fn spawn(init: NoiseChannelInit) -> Self {
         let NoiseChannelInit {
+            generation,
             socket,
             peer_addr,
             session,
@@ -710,6 +796,7 @@ impl NoisePeerTransport {
         };
 
         Self {
+            generation,
             socket,
             peer_addr,
             session,
@@ -727,6 +814,10 @@ impl NoisePeerTransport {
 
     /// Take the in-band signal channel for the direct-upgrade task. Returns
     /// `None` if already taken.
+    pub(crate) fn generation(&self) -> u8 {
+        self.generation
+    }
+
     pub(crate) fn take_signal(&mut self) -> Option<NoiseSignal> {
         self.signal.take()
     }
@@ -905,7 +996,7 @@ mod tests {
 
         let (rx_a, pump_a) = spawn_socket_pump(
             a_sock.clone(),
-            nz_shaper(&identity.routing_hash, &identity.secret),
+            nz_shaper(&identity.routing_hash, identity.secret.as_bytes()),
         );
         let id = identity.clone();
         let accept = tokio::spawn(async move {
@@ -920,14 +1011,12 @@ mod tests {
             )
             .await
         });
-        let rk = identity.routing_hash;
-        let secret = identity.secret;
+        let client = ClientSide::of_share(&identity);
         let connect = noise_connect(
             b_sock,
             a_addr,
             &identity.cert_hash,
-            &rk,
-            &secret,
+            &client,
             Duration::from_secs(5),
             DEFAULT_IDLE,
         );
@@ -975,7 +1064,7 @@ mod tests {
         let relay = lossy_relay(a_sock.local_addr().unwrap(), lose).await;
         let (rx_a, pump_a) = spawn_socket_pump(
             a_sock.clone(),
-            nz_shaper(&identity.routing_hash, &identity.secret),
+            nz_shaper(&identity.routing_hash, identity.secret.as_bytes()),
         );
         let id = identity.clone();
         let accept = tokio::spawn(async move {
@@ -994,8 +1083,7 @@ mod tests {
             b_sock,
             relay,
             &identity.cert_hash,
-            &identity.routing_hash,
-            &identity.secret,
+            &ClientSide::of_share(&identity),
             Duration::from_secs(5),
             DEFAULT_IDLE,
         )
@@ -1042,6 +1130,109 @@ mod tests {
                 .expect("no error");
             assert_eq!(got, p, "{what} lost: both ways");
         }
+    }
+
+    /// The handshake of a client from before hellos, as such a client runs
+    /// it: the bare msg1, then A's msg2 and its cert-auth. Returns the
+    /// cert-auth as A sent it and A's side of the dial.
+    async fn handshake_before_hellos(
+        identity: ShareIdentity,
+    ) -> (Option<Vec<u8>>, Result<NoisePeerTransport, Fault>) {
+        let a_sock = udp("127.0.0.1:0").await;
+        let b_sock = udp("127.0.0.1:0").await;
+        let a_addr = a_sock.local_addr().unwrap();
+        let shaper = nz_shaper(&identity.routing_hash, identity.secret.as_bytes());
+        let (rx_a, pump_a) = spawn_socket_pump(a_sock.clone(), shaper.clone());
+        let id = identity.clone();
+        let accept = tokio::spawn(async move {
+            noise_accept(
+                a_sock,
+                rx_a,
+                rand::random(),
+                Some(pump_a),
+                &id,
+                Duration::from_millis(500),
+                DEFAULT_IDLE,
+            )
+            .await
+        });
+
+        let mut hs = NoiseHandshake::initiator(&identity.routing_hash, &identity.secret).unwrap();
+        let idx_b: u32 = 0x0BAD_CAFE;
+        let mut msg1 = identity.routing_hash.to_vec();
+        msg1.extend_from_slice(&idx_b.to_be_bytes());
+        msg1.extend_from_slice(&hs.write_message(&[]).unwrap());
+        assert_eq!(msg1.len(), NZ_MSG1_MIN);
+        let (mut rx_b, _pump_b) = spawn_socket_pump(b_sock.clone(), shaper.clone());
+        b_sock
+            .send_to(&shaper.obfuscate(&msg1, true), a_addr)
+            .await
+            .unwrap();
+
+        let answer = async {
+            let (msg2, _) = recv_matching(&mut rx_b, Duration::from_millis(500), |d| {
+                d.len() == NZ_MSG2_LEN
+            })
+            .await
+            .ok()?;
+            hs.read_message(&msg2[2 * INDEX_LEN..]).unwrap();
+            let session = hs.into_session().unwrap();
+            let hp = derive_hp_key(&session.handshake_hash);
+            let (pkt, _) = recv_matching(&mut rx_b, Duration::from_millis(500), |d| {
+                d.len() > NZ_MSG2_LEN
+            })
+            .await
+            .ok()?;
+            let (_, channel, auth) = deframe_data(&session, &hp, idx_b, &pkt).unwrap();
+            assert_eq!(channel, CH_AUTH);
+            verify_cert_auth(&auth, &identity.cert_hash, &session.handshake_hash)
+                .expect("the cert-auth such a client reads: bare");
+            Some(auth)
+        }
+        .await;
+        (answer, accept.await.unwrap())
+    }
+
+    /// A share from before hellos still serves the clients that have its
+    /// link, in the form they read: no hello ahead of the cert-auth.
+    #[tokio::test]
+    async fn a_share_from_before_hellos_serves_a_client_from_before_them() {
+        let (auth, a) = handshake_before_hellos(ShareIdentity::generate_legacy()).await;
+        assert!(auth.is_some(), "the client was answered");
+        assert_eq!(a.expect("accepted").generation(), 0);
+    }
+
+    /// The same share runs a client that says hello at the current generation.
+    #[tokio::test]
+    async fn a_share_from_before_hellos_answers_a_hello_with_one() {
+        let (a, b) = connected_pair(ShareIdentity::generate_legacy()).await;
+        assert_eq!(a.generation(), crate::identity::GENERATION);
+        assert_eq!(b.generation(), crate::identity::GENERATION);
+    }
+
+    /// No client from before hellos has a link to a share made since, so a
+    /// msg1 without a hello is not answered there.
+    #[tokio::test]
+    async fn a_new_share_does_not_answer_a_msg1_without_a_hello() {
+        let (auth, a) = handshake_before_hellos(ShareIdentity::generate()).await;
+        assert!(auth.is_none(), "nothing came back");
+        assert!(a.is_err(), "and nothing was accepted");
+    }
+
+    /// A sharer from before hellos would answer with the bare cert-auth;
+    /// the client takes that for what it is.
+    #[test]
+    fn a_bare_cert_auth_tells_the_client_the_sharer_is_outdated() {
+        let id = ShareIdentity::generate();
+        let hh = [7u8; 32];
+        let bare = build_cert_auth(&id, &hh).unwrap();
+        let err = split_hello_auth(&bare).expect_err("refused");
+        assert_eq!(err.reason, Reason::PeerOutdated);
+
+        let with_hello = build_hello_auth(&id, &hh).unwrap();
+        let (hello, cert_auth) = split_hello_auth(&with_hello).unwrap();
+        assert_eq!(hello.generation, crate::identity::GENERATION);
+        verify_cert_auth(cert_auth, &id.cert_hash, &hh).unwrap();
     }
 
     #[test]
@@ -1205,13 +1396,10 @@ mod tests {
         let identity = ShareIdentity::generate();
         let mut hs_b = NoiseHandshake::initiator(&identity.routing_hash, &identity.secret).unwrap();
         let idx_b: u32 = 0xDEAD_BEEF;
-        let noise_msg1 = hs_b.write_message(&[]).unwrap();
+        let noise_msg1 = hs_b.write_message(&Hello::ours().body()).unwrap();
 
         // Reconstruct the on-wire msg1 exactly as noise_connect frames it.
-        let mut msg1 = Vec::new();
-        msg1.extend_from_slice(&identity.routing_hash);
-        msg1.extend_from_slice(&idx_b.to_be_bytes());
-        msg1.extend_from_slice(&noise_msg1);
+        let msg1 = frame_msg1(&identity.routing_hash, idx_b, &noise_msg1);
 
         // A QUIC v1 long-header Initial has the fixed bit set and version
         // 0x00000001 at bytes 1..5. An on-path QUIC classifier keys on that

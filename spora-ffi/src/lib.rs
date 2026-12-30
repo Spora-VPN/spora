@@ -660,6 +660,14 @@ pub enum ConnectError {
     /// The call's [`ConnectCanceller`] was cancelled before the dial
     /// finished.
     Cancelled,
+    /// The link was made by a newer Spora than this one (a link version it
+    /// does not read, or one that asks for a later protocol generation):
+    /// the link is fine, this app needs an update.
+    AppOutdated,
+    /// The sharer answered and runs an older Spora than the link lets it:
+    /// the app on the sharing device needs an update, and trying again
+    /// does not help until it has one.
+    SharerOutdated,
     Generic(String),
 }
 
@@ -668,7 +676,24 @@ impl std::fmt::Display for ConnectError {
         match self {
             ConnectError::Generic(s) => s.fmt(f),
             ConnectError::Cancelled => "cancelled while connecting".fmt(f),
+            ConnectError::AppOutdated => "the link was made by a newer Spora".fmt(f),
+            ConnectError::SharerOutdated => "the sharer runs an older Spora".fmt(f),
             InvalidUrl => "Invalid URL".fmt(f),
+        }
+    }
+}
+
+impl ConnectError {
+    /// What `spora_core::connect` said, as the error an app tells its user
+    /// about: the two a new version of Spora settles by name, the rest as
+    /// their text.
+    fn of_core(e: String) -> Self {
+        if e.contains(spora_core::identity::TOO_NEW) {
+            ConnectError::AppOutdated
+        } else if e.contains(spora_core::identity::PEER_OUTDATED) {
+            ConnectError::SharerOutdated
+        } else {
+            ConnectError::Generic(e)
         }
     }
 }
@@ -731,7 +756,11 @@ fn dial(
     let stop = canceller.map(|c| c.token.clone()).unwrap_or_default();
     let dialed = RUNTIME.block_on(stop.run_until_cancelled(spora_core::connect(url, config)));
     match dialed {
-        Some(result) => result.map_err(ConnectError::Generic),
+        Some(result) => result.map_err(|e| {
+            // The named errors do not carry the core's text: keep it here.
+            log::warn!("FFI connect failed: {e}");
+            ConnectError::of_core(e)
+        }),
         None => {
             info!("FFI connect: cancelled while dialing");
             Err(ConnectError::Cancelled)
@@ -1091,6 +1120,49 @@ mod tests {
         ] {
             assert_eq!(Kind::from(kind).as_str(), code);
         }
+    }
+
+    #[test]
+    fn connect_errors_a_new_version_settles_have_names() {
+        use spora_core::identity::{PEER_OUTDATED, TOO_NEW};
+        assert!(matches!(
+            ConnectError::of_core(format!("{TOO_NEW}: share link version 3")),
+            ConnectError::AppOutdated
+        ));
+        assert!(matches!(
+            ConnectError::of_core(format!(
+                "initial dial: {PEER_OUTDATED}: before generation 1"
+            )),
+            ConnectError::SharerOutdated
+        ));
+        assert!(matches!(
+            ConnectError::of_core("initial dial: handshake timed out".into()),
+            ConnectError::Generic(text) if text == "initial dial: handshake timed out"
+        ));
+    }
+
+    #[test]
+    fn a_link_from_a_newer_spora_is_this_apps_to_update_for() {
+        let _g = lock(&TEST_LOCK);
+        let dir = tempfile::tempdir().unwrap();
+        // Version 3 of the link, which this build does not read. Refused
+        // before any dial: the address names no one.
+        let url = format!(
+            "https://example.invalid/s/Aw{}?r=127.0.0.1:9",
+            "A".repeat(58)
+        );
+        let result = connect(
+            url,
+            -1,
+            Box::new(NoProtector),
+            None,
+            Some(dir.path().to_string_lossy().into_owned()),
+            None,
+        );
+        assert!(
+            matches!(result, Err(ConnectError::AppOutdated)),
+            "{result:?}"
+        );
     }
 
     #[test]

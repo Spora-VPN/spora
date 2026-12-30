@@ -272,8 +272,11 @@ impl Api {
         for b in &bases {
             check_base(b)?;
         }
+        // The key exchange prefers the hybrid (X25519MLKEM768) and falls
+        // back to the classical groups: the fronts decide which they have.
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(spora_core::kx::web_client())
             .root_certs(ureq::tls::RootCerts::WebPki)
             .build();
         let agent: ureq::Agent = ureq::Agent::config_builder()

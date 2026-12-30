@@ -29,7 +29,8 @@ use tokio::net::TcpStream;
 
 use crate::e2e::{E2eSession, client_authenticate, client_handshake, client_start};
 use crate::e2e_tls;
-use crate::identity::{CertHash, RelayProtocol, RoutingHash, SECRET_LEN};
+use crate::hello::ClientSide;
+use crate::identity::{CertHash, RelayProtocol};
 use crate::record::{Carrier, Fault, PathKind, Reason, Recorder, StepHandle, StepKind};
 use crate::signal::SignalChannel;
 use crate::transport::IpTransport;
@@ -57,6 +58,9 @@ pub(crate) struct PeerSession {
     /// PMTUD-converged datagram size from (stream and Noise carriers). Ignored
     /// when `quic_conn` is `Some` (PMTUD drives the MTU there).
     pub fixed_mtu: u16,
+    /// The protocol generation the two ends run the session at
+    /// ([`crate::identity::GENERATION`]).
+    pub generation: u8,
 }
 
 impl PeerSession {
@@ -79,6 +83,7 @@ impl PeerSession {
             conn,
             transport,
             signal,
+            generation,
         } = session;
         Self {
             remote_addr: conn.remote_address(),
@@ -86,6 +91,7 @@ impl PeerSession {
             quic_conn: Some(conn),
             signal: Some(signal),
             fixed_mtu: STREAM_TUNNEL_MTU, // unused: PMTUD drives a QUIC session's MTU
+            generation,
         }
     }
 }
@@ -96,14 +102,12 @@ pub(crate) struct DialCtx<'a> {
     pub target: SocketAddr,
     /// The sharer's device, as the URL names it: what the handshake pins.
     pub cert_hash: CertHash,
-    /// Where the relay routes us: the DCID, the nz prefix, the CONNECT key.
-    pub routing_hash: RoutingHash,
-    pub secret: [u8; SECRET_LEN],
+    /// The link's secret, what the far end is held to, and where the relay
+    /// routes us (`client.routing_hash`: the DCID, the nz prefix, the CONNECT
+    /// key).
+    pub client: ClientSide,
     pub protector: &'a SocketProtector,
     pub timings: &'a Timings,
-    /// Wait for the sharer's accept-ack (relay path: surfaces a bad/expired
-    /// secret as a connect error instead of a silent reconnect loop).
-    pub expect_ack: bool,
     /// Where this dial's steps are written. Classification has to happen
     /// here, at the innermost site: by the time an error has been flattened
     /// into the caller's `io::Error` its kind is already gone.
@@ -121,7 +125,7 @@ pub(crate) trait RelayClient: Send + Sync {
 
 /// Whether a dial of this protocol may run beside another attempt of the
 /// same dial (see `dial_relays`): only where the client sees the handshake
-/// finish before anything proves the secret, so that it can present the
+/// finish before anything proves the secret, so that it can prove the
 /// secret on one attempt alone. The QUIC carriers ([`quic_start`]) do. nz
 /// proves the secret in its first message (the pre-shared key), and the
 /// TCP carrier dials in one go, so those run alone.
@@ -141,7 +145,7 @@ pub(crate) fn relay_client_for(protocol: RelayProtocol) -> Box<dyn RelayClient> 
 
 /// A QUIC dial (UDP relay or Direct) whose first Initial is out, and nothing
 /// secret yet: [`client_handshake`] completes it, and only then does the
-/// caller decide whether to present the secret ([`client_authenticate`]).
+/// caller decide whether to prove the secret there ([`client_authenticate`]).
 pub(crate) struct QuicStart {
     pub connecting: quinn::Connecting,
     /// The dial's `handshake` step, started: it covers the authentication
@@ -182,7 +186,7 @@ pub(crate) fn quic_start(ctx: &DialCtx<'_>, rk_dcid: bool) -> Result<QuicStart, 
     let endpoint = crate::e2e::client_endpoint_with_dcid(
         std_socket,
         ctx.cert_hash,
-        ctx.routing_hash,
+        ctx.client.routing_hash,
         ctx.timings,
         rk_dcid,
     )?;
@@ -207,7 +211,7 @@ pub(crate) fn quic_start(ctx: &DialCtx<'_>, rk_dcid: bool) -> Result<QuicStart, 
 }
 
 /// A whole QUIC dial in one go (see [`quic_start`]): the handshake within
-/// the dial's `relay_dial_timeout`, then the secret.
+/// the dial's `relay_dial_timeout`, then the hellos.
 async fn quic_dial(ctx: DialCtx<'_>, rk_dcid: bool) -> Result<PeerSession, Fault> {
     let QuicStart {
         connecting,
@@ -215,7 +219,7 @@ async fn quic_dial(ctx: DialCtx<'_>, rk_dcid: bool) -> Result<PeerSession, Fault
     } = quic_start(&ctx, rk_dcid)?;
     let budget = ctx.timings.relay_dial_timeout;
     let result = match tokio::time::timeout(budget, client_handshake(connecting, || {})).await {
-        Ok(Ok(conn)) => client_authenticate(conn, &ctx.secret, ctx.expect_ack).await,
+        Ok(Ok(conn)) => client_authenticate(conn, &ctx.client).await,
         Ok(Err(e)) => Err(e),
         Err(_) => Err(Fault::new(
             Reason::HandshakeTimeout,
@@ -235,7 +239,7 @@ async fn quic_dial(ctx: DialCtx<'_>, rk_dcid: bool) -> Result<PeerSession, Fault
 }
 
 /// TCP/TLS relay dial: connect to the relay, send the CONNECT preamble (routing
-/// key), then run the end-to-end TLS handshake + secret over the spliced stream.
+/// key), then run the end-to-end TLS handshake + hellos over the spliced stream.
 async fn tcp_tls_dial(ctx: DialCtx<'_>) -> Result<PeerSession, Fault> {
     let connect = ctx
         .rec
@@ -256,10 +260,10 @@ async fn tcp_tls_dial(ctx: DialCtx<'_>) -> Result<PeerSession, Fault> {
     let _ = tcp.set_nodelay(true);
     protect_tcp(ctx.protector, &tcp);
     // Clients do not authenticate to relays: their auth is the E2E secret.
-    tcp.write_all(&relay_client::tcp::build_connect(&ctx.routing_hash))
+    tcp.write_all(&relay_client::tcp::build_connect(&ctx.client.routing_hash))
         .await
         .map_err(|e| Fault::from_io(&e).context("tcp preamble write"))?;
-    // End-to-end TLS (pinned to cert_hash) + secret over the spliced stream.
+    // End-to-end TLS (pinned to cert_hash) + hellos over the spliced stream.
     // The relay forwards ciphertext only; this is the E2E channel.
     let hs = ctx
         .rec
@@ -267,7 +271,7 @@ async fn tcp_tls_dial(ctx: DialCtx<'_>) -> Result<PeerSession, Fault> {
         .via(ctx.target)
         .carrier(Carrier::TcpTls)
         .path(PathKind::Relay);
-    let transport = match e2e_tls::connect(tcp, ctx.cert_hash, &ctx.secret).await {
+    let (transport, generation) = match e2e_tls::connect(tcp, ctx.cert_hash, &ctx.client).await {
         Ok(t) => {
             hs.ok();
             t
@@ -283,6 +287,7 @@ async fn tcp_tls_dial(ctx: DialCtx<'_>) -> Result<PeerSession, Fault> {
         quic_conn: None,
         signal: None,
         fixed_mtu: STREAM_TUNNEL_MTU,
+        generation,
     })
 }
 
@@ -323,8 +328,7 @@ async fn noise_dial(ctx: DialCtx<'_>) -> Result<PeerSession, Fault> {
         socket,
         ctx.target,
         &ctx.cert_hash,
-        &ctx.routing_hash,
-        &ctx.secret,
+        &ctx.client,
         ctx.timings.relay_dial_timeout,
         ctx.timings.quic_idle_timeout,
     )
@@ -341,12 +345,14 @@ async fn noise_dial(ctx: DialCtx<'_>) -> Result<PeerSession, Fault> {
     };
     // The in-band signal channel drives the hole-punch direct upgrade.
     let signal = transport.take_signal().map(SignalChannel::noise);
+    let generation = transport.generation();
     Ok(PeerSession {
         transport: Box::new(transport),
         remote_addr: ctx.target,
         quic_conn: None,
         signal,
         fixed_mtu: crate::transport::noise::NZ_TUNNEL_MTU,
+        generation,
     })
 }
 

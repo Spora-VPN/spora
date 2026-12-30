@@ -8,14 +8,16 @@
 //!   (`SHA-256(cert DER)[..20]`) identifies the device to relays, to the API
 //!   and to clients, who pin the cert by it.
 //! - [`Share`]: one shared connection, made once and never changed — its
-//!   share id (8 random public bytes), its secret (16 random bytes, the
-//!   password URL holders present) and its relays, each with the
+//!   share id (8 random public bytes), its [`Secret`] (32 random bytes, what
+//!   URL holders prove they hold; 16 in a share made before protocol
+//!   generations), its protocol floor and its relays, each with the
 //!   [`Credential`] the sharer presents there. The platform stores it as an
 //!   opaque blob ([`Share::to_blob`]); the URL is a pure function of it, so
 //!   new relays mean a new share and a new URL.
 //! - [`Token`]: the public projection of a share, what a share URL carries:
-//!   `https://spora.to/s/<base64url(version || cert hash || share id ||
-//!   secret)>?r=<host>:<port>[&r=…]`.
+//!   `https://spora.to/s/<base64url(2 || floor || cert hash || share id ||
+//!   secret)>?r=<host>:<port>[&r=…]`, or for a share with a 16-byte secret
+//!   the version 1 form `1 || cert hash || share id || secret`.
 //! - [`ShareIdentity`]: what a running share serves with — the device's key
 //!   and cert plus the share's id, secret and **routing hash**
 //!   (`SHA-256(cert hash || share id)[..20]`, the on-wire form of the routing
@@ -41,11 +43,100 @@ pub use relay_client::protocol::{
 const URL_HOST: &str = "spora.to";
 const URL_PATH_PREFIX: &str = "/s/";
 
-pub const SECRET_LEN: usize = 16;
-/// The first byte of a share URL's blob.
-const URL_VERSION: u8 = 1;
-/// `version | cert hash | share id | secret`: 45 bytes, 60 base64url chars.
-const TOKEN_BLOB_LEN: usize = 1 + CERT_HASH_LEN + SHARE_ID_LEN + SECRET_LEN;
+/// The protocol generation this build speaks: what two peers tell each other
+/// in their hellos ([`crate::hello`]) and what a new share's link carries as
+/// its floor. It goes up when the protocol gains something a peer must not be
+/// talked out of.
+///
+/// - 0: before hellos. The client sends the secret itself once the carrier's
+///   handshake is done. Only shares with a 16-byte secret are served this way,
+///   to clients from before generation 1.
+/// - 1: hellos; on the TLS carriers the secret is proven both ways by a MAC
+///   bound to the session and never sent, and the key exchange is the hybrid
+///   X25519MLKEM768.
+pub const GENERATION: u8 = 1;
+
+/// The first byte of a share URL's blob: 1 for a share with a 16-byte secret,
+/// 2 for every share made since.
+const URL_VERSION_1: u8 = 1;
+const URL_VERSION_2: u8 = 2;
+/// `1 | cert hash | share id | secret(16)`: 45 bytes, 60 base64url chars.
+const TOKEN_BLOB_LEN_1: usize = 1 + CERT_HASH_LEN + SHARE_ID_LEN + Secret::LEGACY_LEN;
+/// `2 | floor | cert hash | share id | secret(32)`: 62 bytes, 83 base64url
+/// chars.
+const TOKEN_BLOB_LEN_2: usize = 2 + CERT_HASH_LEN + SHARE_ID_LEN + Secret::LEN;
+
+/// A share's secret: 32 random bytes, or 16 in a share made before protocol
+/// generations (a version 1 link). Its length is part of what the share is:
+/// a 16-byte secret is one that clients sent over the wire as it is, and the
+/// only kind a sharer still accepts that way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Secret {
+    len: u8,
+    bytes: [u8; Secret::LEN],
+}
+
+impl Secret {
+    pub const LEN: usize = 32;
+    /// The length in a share made before protocol generations.
+    pub const LEGACY_LEN: usize = 16;
+
+    /// A fresh 32-byte secret.
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; Self::LEN];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        Self {
+            len: Self::LEN as u8,
+            bytes,
+        }
+    }
+
+    /// A fresh 16-byte secret, as shares had before protocol generations.
+    pub fn generate_legacy() -> Self {
+        let mut bytes = [0u8; Self::LEN];
+        rand::thread_rng().fill_bytes(&mut bytes[..Self::LEGACY_LEN]);
+        Self {
+            len: Self::LEGACY_LEN as u8,
+            bytes,
+        }
+    }
+
+    /// From stored or received bytes: 32, or 16 for a legacy secret. The
+    /// error names the length only.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != Self::LEN && bytes.len() != Self::LEGACY_LEN {
+            return Err(format!(
+                "a secret is {} or {} bytes, not {}",
+                Self::LEN,
+                Self::LEGACY_LEN,
+                bytes.len()
+            ));
+        }
+        let mut out = [0u8; Self::LEN];
+        out[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            len: bytes.len() as u8,
+            bytes: out,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    /// A 16-byte secret: the share is from before protocol generations.
+    pub fn is_legacy(&self) -> bool {
+        self.len as usize == Self::LEGACY_LEN
+    }
+}
+
+/// Written by hand so the secret never reaches a log.
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Its length is no secret, and `floor` beside it already tells it.
+        f.write_str("<redacted>")
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Device identity
@@ -188,7 +279,12 @@ impl RelayEntry {
 pub struct Share {
     pub cert_hash: CertHash,
     pub share_id: ShareId,
-    pub secret: [u8; SECRET_LEN],
+    pub secret: Secret,
+    /// The protocol floor: the [`GENERATION`] the sharer spoke when it made
+    /// the share, which its link carries so that a client refuses to be
+    /// served by anything older. 0 in a share with a 16-byte secret, whose
+    /// version 1 link has no place for one.
+    pub floor: u8,
     /// In preference order, as written into the URL.
     pub relays: Vec<RelayEntry>,
 }
@@ -199,30 +295,75 @@ impl std::fmt::Debug for Share {
         f.debug_struct("Share")
             .field("cert_hash", &relay_client::protocol::hex(&self.cert_hash))
             .field("share_id", &relay_client::protocol::hex(&self.share_id))
-            .field("secret", &"<redacted>")
+            .field("secret", &self.secret)
+            .field("floor", &self.floor)
             .field("relays", &self.relays)
             .finish()
     }
 }
 
 const SHARE_MAGIC: [u8; 4] = *b"sSHR";
-const SHARE_VERSION: u8 = 1;
+/// A share with a 16-byte secret: `… | secret(16) | …`.
+const SHARE_VERSION_1: u8 = 1;
+/// Every share made since: `… | floor(1) | secret(32) | …`.
+const SHARE_VERSION_2: u8 = 2;
+
+/// Whether a secret and a floor belong together: a 16-byte secret has no
+/// floor, a 32-byte one has a floor this build can meet.
+fn check_floor(secret: &Secret, floor: u8, what: &str) -> Result<(), String> {
+    match (secret.is_legacy(), floor) {
+        (true, 0) => Ok(()),
+        (true, _) => Err(format!("{what}: a 16-byte secret with a protocol floor")),
+        (false, 0) => Err(format!("{what}: a 32-byte secret without a protocol floor")),
+        (false, f) if f > GENERATION => Err(format!(
+            "{what}: {TOO_NEW}: it needs protocol generation {f}, this build speaks {GENERATION}"
+        )),
+        (false, _) => Ok(()),
+    }
+}
+
+/// What the error says when a link or a stored share was made by a newer
+/// Spora than this one. A platform recognizes it to say that the app needs an
+/// update.
+pub const TOO_NEW: &str = "made_by_newer_spora";
+
+/// What the error of a failed [`connect`](crate::connect) says when the
+/// sharer answered and runs an older Spora than the link lets it: one from
+/// before protocol generation 1, or one under the link's floor. A platform
+/// recognizes it to say that the Spora on the sharing device needs an
+/// update: nothing this end can do gets through.
+pub const PEER_OUTDATED: &str = "sharer_runs_older_spora";
 
 impl Share {
     /// A new share of `device` over `relays`, with a fresh share id and
     /// secret. Needs at least one relay (a `Direct` endpoint counts).
     pub fn new(device: &DeviceIdentity, relays: Vec<RelayEntry>) -> Result<Self, String> {
+        Self::make(device, relays, Secret::generate(), GENERATION)
+    }
+
+    /// A share as builds before protocol generations made them: a 16-byte
+    /// secret, a version 1 link, served to clients that send the secret
+    /// itself. For tests of that path; nothing else should make one.
+    pub fn new_legacy(device: &DeviceIdentity, relays: Vec<RelayEntry>) -> Result<Self, String> {
+        Self::make(device, relays, Secret::generate_legacy(), 0)
+    }
+
+    fn make(
+        device: &DeviceIdentity,
+        relays: Vec<RelayEntry>,
+        secret: Secret,
+        floor: u8,
+    ) -> Result<Self, String> {
         if relays.is_empty() {
             return Err("a share needs at least one relay endpoint".into());
         }
         let mut share_id = [0u8; SHARE_ID_LEN];
-        let mut secret = [0u8; SECRET_LEN];
         rand::thread_rng().fill_bytes(&mut share_id);
-        rand::thread_rng().fill_bytes(&mut secret);
         Ok(Self {
             cert_hash: device.cert_hash(),
             share_id,
             secret,
+            floor,
             relays,
         })
     }
@@ -249,6 +390,7 @@ impl Share {
             cert_hash: self.cert_hash,
             share_id: self.share_id,
             secret: self.secret,
+            floor: self.floor,
             relays: self.endpoints(),
         }
     }
@@ -258,17 +400,28 @@ impl Share {
     }
 
     /// The share as an opaque, versioned blob for the platform to store.
-    /// Layout (big-endian): `MAGIC(4) | VERSION(1) | cert_hash(20) |
-    /// share_id(8) | secret(16) | count(u16) | entries`, an entry being
-    /// `endpoint_len(u16) | endpoint (the URL's ?r= form) | kind(1: 0 none,
-    /// 1 static, 2 spora) | [len(u16) | bytes]` (the bytes for static only).
+    /// Layout (big-endian): `MAGIC(4) | VERSION(1)=2 | cert_hash(20) |
+    /// share_id(8) | floor(1) | secret(32) | count(u16) | entries`, an entry
+    /// being `endpoint_len(u16) | endpoint (the URL's ?r= form) | kind(1: 0
+    /// none, 1 static, 2 spora) | [len(u16) | bytes]` (the bytes for static
+    /// only). A share with a 16-byte secret keeps the layout it was first
+    /// stored in, version 1: no floor, `secret(16)`. So its blob stays what
+    /// the platform already holds, and a build from before version 2 still
+    /// reads it.
     pub fn to_blob(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&SHARE_MAGIC);
-        out.push(SHARE_VERSION);
-        out.extend_from_slice(&self.cert_hash);
-        out.extend_from_slice(&self.share_id);
-        out.extend_from_slice(&self.secret);
+        if self.secret.is_legacy() {
+            out.push(SHARE_VERSION_1);
+            out.extend_from_slice(&self.cert_hash);
+            out.extend_from_slice(&self.share_id);
+        } else {
+            out.push(SHARE_VERSION_2);
+            out.extend_from_slice(&self.cert_hash);
+            out.extend_from_slice(&self.share_id);
+            out.push(self.floor);
+        }
+        out.extend_from_slice(self.secret.as_bytes());
         out.extend_from_slice(&(self.relays.len() as u16).to_be_bytes());
         for r in &self.relays {
             let ep = r.endpoint.to_url_param();
@@ -296,17 +449,30 @@ impl Share {
             return Err("share blob: bad magic".into());
         }
         let version = r.u8()?;
-        if version != SHARE_VERSION {
+        if version != SHARE_VERSION_1 && version != SHARE_VERSION_2 {
+            // A later version is a share a newer Spora stored; say so, for a
+            // caller that would otherwise replace it.
+            let newer = if version > SHARE_VERSION_2 {
+                format!("{TOO_NEW}: ")
+            } else {
+                String::new()
+            };
             return Err(format!(
-                "share blob: unsupported version {version} (this build reads {SHARE_VERSION})"
+                "share blob: {newer}unsupported version {version} (this build reads \
+                 {SHARE_VERSION_1} and {SHARE_VERSION_2})"
             ));
         }
         let mut cert_hash = [0u8; CERT_HASH_LEN];
         cert_hash.copy_from_slice(r.take(CERT_HASH_LEN)?);
         let mut share_id = [0u8; SHARE_ID_LEN];
         share_id.copy_from_slice(r.take(SHARE_ID_LEN)?);
-        let mut secret = [0u8; SECRET_LEN];
-        secret.copy_from_slice(r.take(SECRET_LEN)?);
+        let (floor, secret) = if version == SHARE_VERSION_1 {
+            (0, Secret::from_slice(r.take(Secret::LEGACY_LEN)?)?)
+        } else {
+            let floor = r.u8()?;
+            (floor, Secret::from_slice(r.take(Secret::LEN)?)?)
+        };
+        check_floor(&secret, floor, "share blob")?;
         let count = r.u16()? as usize;
         let mut relays = Vec::with_capacity(count.min(64));
         for _ in 0..count {
@@ -333,13 +499,14 @@ impl Share {
             cert_hash,
             share_id,
             secret,
+            floor,
             relays,
         })
     }
 }
 
 /// What a running share serves with: the device's key and cert, and the
-/// share's id, secret and routing hash.
+/// share's id, secret, floor and routing hash.
 #[derive(Clone)]
 pub struct ShareIdentity {
     pub cert_der_bytes: Vec<u8>,
@@ -347,7 +514,9 @@ pub struct ShareIdentity {
     pub cert_hash: CertHash,
     pub share_id: ShareId,
     pub routing_hash: RoutingHash,
-    pub secret: [u8; SECRET_LEN],
+    pub secret: Secret,
+    /// The share's protocol floor ([`Share::floor`]).
+    pub floor: u8,
 }
 
 /// The error [`ShareIdentity::new`] gives a share made under another device
@@ -373,6 +542,7 @@ impl ShareIdentity {
             share_id: share.share_id,
             routing_hash: share.routing_hash(),
             secret: share.secret,
+            floor: share.floor,
         })
     }
 
@@ -382,6 +552,24 @@ impl ShareIdentity {
         let share =
             Share::open(&device, vec![RelayEndpoint::new("127.0.0.1", 1)]).expect("one endpoint");
         Self::new(&device, &share).expect("same device")
+    }
+
+    /// [`ShareIdentity::generate`] for a share from before protocol
+    /// generations ([`Share::new_legacy`]): tests of that path.
+    pub fn generate_legacy() -> Self {
+        let device = DeviceIdentity::generate();
+        let share = Share::new_legacy(
+            &device,
+            vec![RelayEntry::open(RelayEndpoint::new("127.0.0.1", 1))],
+        )
+        .expect("one endpoint");
+        Self::new(&device, &share).expect("same device")
+    }
+
+    /// Whether a client that sends the secret itself is served: only by a
+    /// share from before protocol generations, whose link such clients read.
+    pub fn accepts_legacy_clients(&self) -> bool {
+        self.secret.is_legacy()
     }
 
     /// Fresh owned `CertificateDer` view of the bytes (clones once).
@@ -401,6 +589,7 @@ impl ShareIdentity {
             cert_hash: self.cert_hash,
             share_id: self.share_id,
             secret: self.secret,
+            floor: self.floor,
             relays,
         }
     }
@@ -638,7 +827,12 @@ pub struct Token {
     /// The sharer's device: the client pins the cert to it.
     pub cert_hash: CertHash,
     pub share_id: ShareId,
-    pub secret: [u8; SECRET_LEN],
+    pub secret: Secret,
+    /// The protocol floor ([`Share::floor`]): the client refuses a sharer
+    /// whose hello names a lower [`GENERATION`]. 0 in a version 1 link, which
+    /// has none; a client of generation 1 or later still never speaks
+    /// generation 0.
+    pub floor: u8,
     pub relays: Vec<RelayEndpoint>,
 }
 
@@ -649,7 +843,8 @@ impl std::fmt::Debug for Token {
         f.debug_struct("Token")
             .field("cert_hash", &relay_client::protocol::hex(&self.cert_hash))
             .field("share_id", &relay_client::protocol::hex(&self.share_id))
-            .field("secret", &"<redacted>")
+            .field("secret", &self.secret)
+            .field("floor", &self.floor)
             .field("relays", &self.relays)
             .finish()
     }
@@ -667,11 +862,18 @@ impl Token {
     /// string formatting so the `:` stays literal (a human-shareable URL),
     /// rather than `query_pairs_mut`, which would percent-encode it.
     pub fn to_url(&self) -> Url {
-        let mut blob = [0u8; TOKEN_BLOB_LEN];
-        blob[0] = URL_VERSION;
-        blob[1..1 + CERT_HASH_LEN].copy_from_slice(&self.cert_hash);
-        blob[1 + CERT_HASH_LEN..1 + CERT_HASH_LEN + SHARE_ID_LEN].copy_from_slice(&self.share_id);
-        blob[1 + CERT_HASH_LEN + SHARE_ID_LEN..].copy_from_slice(&self.secret);
+        // Version 1 for a 16-byte secret (the link such a share always had),
+        // version 2 with the floor for every other.
+        let mut blob = Vec::with_capacity(TOKEN_BLOB_LEN_2);
+        if self.secret.is_legacy() {
+            blob.push(URL_VERSION_1);
+        } else {
+            blob.push(URL_VERSION_2);
+            blob.push(self.floor);
+        }
+        blob.extend_from_slice(&self.cert_hash);
+        blob.extend_from_slice(&self.share_id);
+        blob.extend_from_slice(self.secret.as_bytes());
         let encoded = URL_SAFE_NO_PAD.encode(blob);
         let query = self
             .relays
@@ -703,25 +905,43 @@ impl Token {
         let blob = URL_SAFE_NO_PAD
             .decode(blob_b64)
             .map_err(|e| format!("invalid base64 in URL token: {}", e))?;
-        if blob.len() != TOKEN_BLOB_LEN {
-            return Err(format!(
-                "token blob is {} bytes, expected {} (a link made by an older Spora?)",
-                blob.len(),
-                TOKEN_BLOB_LEN
-            ));
-        }
-        if blob[0] != URL_VERSION {
-            return Err(format!(
-                "share link version {} is not one this build reads ({URL_VERSION})",
-                blob[0]
-            ));
-        }
+        // The version first: a link of a later version is longer, and should
+        // be told from a mangled one.
+        let (floor, rest) = match blob.first() {
+            Some(&URL_VERSION_1) if blob.len() == TOKEN_BLOB_LEN_1 => (0, &blob[1..]),
+            Some(&URL_VERSION_2) if blob.len() == TOKEN_BLOB_LEN_2 => (blob[1], &blob[2..]),
+            Some(&v @ (URL_VERSION_1 | URL_VERSION_2)) => {
+                return Err(format!(
+                    "token blob is {} bytes, a version {v} link has {} (a link made by an \
+                     older Spora?)",
+                    blob.len(),
+                    if v == URL_VERSION_1 {
+                        TOKEN_BLOB_LEN_1
+                    } else {
+                        TOKEN_BLOB_LEN_2
+                    },
+                ));
+            }
+            Some(&v) if v > URL_VERSION_2 => {
+                return Err(format!(
+                    "{TOO_NEW}: share link version {v} is not one this build reads \
+                     ({URL_VERSION_1}, {URL_VERSION_2})"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "token blob of {} bytes is not a share link this build reads (a link \
+                     made by an older Spora?)",
+                    blob.len()
+                ));
+            }
+        };
         let mut cert_hash = [0u8; CERT_HASH_LEN];
-        cert_hash.copy_from_slice(&blob[1..1 + CERT_HASH_LEN]);
+        cert_hash.copy_from_slice(&rest[..CERT_HASH_LEN]);
         let mut share_id = [0u8; SHARE_ID_LEN];
-        share_id.copy_from_slice(&blob[1 + CERT_HASH_LEN..1 + CERT_HASH_LEN + SHARE_ID_LEN]);
-        let mut secret = [0u8; SECRET_LEN];
-        secret.copy_from_slice(&blob[1 + CERT_HASH_LEN + SHARE_ID_LEN..]);
+        share_id.copy_from_slice(&rest[CERT_HASH_LEN..CERT_HASH_LEN + SHARE_ID_LEN]);
+        let secret = Secret::from_slice(&rest[CERT_HASH_LEN + SHARE_ID_LEN..])?;
+        check_floor(&secret, floor, "share link")?;
 
         let relays = url
             .query_pairs()
@@ -736,8 +956,16 @@ impl Token {
             cert_hash,
             share_id,
             secret,
+            floor,
             relays,
         })
+    }
+
+    /// The lowest [`GENERATION`] this client lets the sharer speak: the
+    /// link's floor, and never under 1 (a client that proves the secret does
+    /// not fall back to sending it).
+    pub fn required_generation(&self) -> u8 {
+        self.floor.max(1)
     }
 }
 

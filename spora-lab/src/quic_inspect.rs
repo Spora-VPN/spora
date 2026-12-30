@@ -88,11 +88,34 @@ fn client_initial_keys(dcid: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 // ---------------------------------------------------------------------------
 // Initial packet decryption.
 
-/// If `udp_payload` is a QUIC v1 **Initial** from a client, decrypt it and
-/// return the reassembled CRYPTO stream (the TLS handshake bytes). Returns
-/// `None` for any non-Initial / unparseable / undecryptable input.
-fn decrypt_initial(udp_payload: &[u8]) -> Option<Vec<u8>> {
-    let pkt = udp_payload;
+/// What one client Initial carries of the TLS handshake: its DCID (which
+/// names the connection attempt and keys the packet) and its CRYPTO frames
+/// as `(offset, data)`.
+struct InitialCrypto {
+    dcid: Vec<u8>,
+    fragments: Vec<(u64, Vec<u8>)>,
+}
+
+/// The client Initials in one captured UDP payload, in order. There is more
+/// than one where QUIC packets are coalesced in a datagram, and where the
+/// capture shows several datagrams as one: a sender that hands the kernel a
+/// batch (GSO) is seen on a veth before the batch is cut up, so the two
+/// Initials of one flight arrive here as a single payload.
+fn initials_in(udp_payload: &[u8]) -> Vec<InitialCrypto> {
+    let mut out = Vec::new();
+    let mut rest = udp_payload;
+    while let Some((initial, end)) = decrypt_initial(rest) {
+        out.push(initial);
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// If `pkt` starts with a QUIC v1 **Initial** from a client, decrypt it and
+/// return its CRYPTO frames (pieces of the TLS handshake bytes) and where
+/// the packet ends in `pkt`. Returns `None` for any non-Initial /
+/// unparseable / undecryptable input.
+fn decrypt_initial(pkt: &[u8]) -> Option<(InitialCrypto, usize)> {
     let b0 = *pkt.first()?;
     // Long header (0x80) with fixed bit (0x40), packet type 0 = Initial.
     if b0 & 0xc0 != 0xc0 || (b0 >> 4) & 0x03 != 0 {
@@ -152,12 +175,18 @@ fn decrypt_initial(udp_payload: &[u8]) -> Option<Vec<u8>> {
         )
         .ok()?;
 
-    reassemble_crypto(plaintext)
+    Some((
+        InitialCrypto {
+            dcid: dcid.to_vec(),
+            fragments: crypto_fragments(plaintext)?,
+        },
+        payload_end,
+    ))
 }
 
-/// Reassemble CRYPTO frame data (RFC 9000 §19.6) from a decrypted Initial
-/// payload, skipping PADDING/PING. Returns the contiguous stream from offset 0.
-fn reassemble_crypto(frames: &[u8]) -> Option<Vec<u8>> {
+/// The CRYPTO frames (RFC 9000 §19.6) of a decrypted Initial payload,
+/// skipping PADDING/PING.
+fn crypto_fragments(frames: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
     let mut fragments: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut i = 0;
     while i < frames.len() {
@@ -174,14 +203,22 @@ fn reassemble_crypto(frames: &[u8]) -> Option<Vec<u8>> {
             _ => break, // unknown frame: stop (a client Initial won't have these)
         }
     }
-    fragments.sort_by_key(|(off, _)| *off);
-    let mut out = Vec::new();
-    for (off, data) in fragments {
-        if off as usize == out.len() {
-            out.extend_from_slice(&data);
+    Some(fragments)
+}
+
+/// The contiguous CRYPTO stream from offset 0 that `fragments` make, from
+/// however many packets they came (a resent piece overlaps what is there).
+fn contiguous(fragments: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let mut sorted: Vec<&(u64, Vec<u8>)> = fragments.iter().collect();
+    sorted.sort_by_key(|(off, _)| *off);
+    let mut out: Vec<u8> = Vec::new();
+    for (off, data) in sorted {
+        let off = *off as usize;
+        if off <= out.len() && off + data.len() > out.len() {
+            out.extend_from_slice(&data[out.len() - off..]);
         }
     }
-    (!out.is_empty()).then_some(out)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +243,10 @@ fn parse_client_hello(tls: &[u8]) -> Option<ClientHelloInfo> {
     if *tls.first()? != 0x01 {
         return None; // not a ClientHello handshake message
     }
+    // All of it, and no more: a ClientHello with a hybrid key share is in
+    // two Initial packets, and half of one must not parse as one.
+    let len = u32::from_be_bytes([0, *tls.get(1)?, *tls.get(2)?, *tls.get(3)?]) as usize;
+    let tls = tls.get(..4 + len)?;
     p += 4; // handshake type (1) + length (3)
     p += 2; // legacy_version
     p += 32; // random
@@ -398,12 +439,26 @@ pub fn udp_payloads_from_pcap(pcap: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Inspect a capture and return the first decryptable client Initial's
-/// ClientHello (SNI/ALPN/JA4). `None` if no Initial was captured/decrypted.
+/// Inspect a capture and return the ClientHello (SNI/ALPN/JA4) of the first
+/// connection attempt in it, put together from as many of that attempt's
+/// client Initials as it takes (with a hybrid key share: two). `None` if no
+/// whole ClientHello was captured/decrypted.
 pub fn first_client_hello(pcap: &[u8]) -> Option<ClientHelloInfo> {
-    udp_payloads_from_pcap(pcap)
-        .iter()
-        .find_map(|p| decrypt_initial(p).and_then(|tls| parse_client_hello(&tls)))
+    let mut attempt: Option<Vec<u8>> = None;
+    let mut fragments: Vec<(u64, Vec<u8>)> = Vec::new();
+    for payload in udp_payloads_from_pcap(pcap) {
+        for initial in initials_in(&payload) {
+            // One attempt's Initials share the DCID the client chose for it.
+            if *attempt.get_or_insert_with(|| initial.dcid.clone()) != initial.dcid {
+                continue;
+            }
+            fragments.extend(initial.fragments);
+            if let Some(hello) = parse_client_hello(&contiguous(&fragments)) {
+                return Some(hello);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -419,6 +474,26 @@ mod tests {
         assert_eq!(hex(&key), "1f369613dd76d5467730efcbe3b1a22d");
         assert_eq!(hex(&iv), "fa044b2f42a3fd3b46fb255c");
         assert_eq!(hex(&hp), "9f50449e04a0e810283a1e9933adedd2");
+    }
+
+    #[test]
+    fn crypto_pieces_from_several_packets_make_one_stream() {
+        let pieces = vec![
+            (4u64, vec![4u8, 5, 6]),
+            (0, vec![0, 1, 2, 3]),
+            (2, vec![2, 3, 4]), // resent, overlapping
+            (9, vec![9]),       // a gap before it: not reached
+        ];
+        assert_eq!(contiguous(&pieces), [0, 1, 2, 3, 4, 5, 6]);
+        assert!(contiguous(&[(1, vec![1])]).is_empty());
+    }
+
+    #[test]
+    fn half_a_client_hello_does_not_parse() {
+        // type 1, length 100, and 10 bytes of it.
+        let mut half = vec![0x01, 0x00, 0x00, 100];
+        half.extend_from_slice(&[0u8; 10]);
+        assert!(parse_client_hello(&half).is_none());
     }
 
     #[test]

@@ -5,7 +5,9 @@ pub mod dns;
 pub mod e2e;
 pub mod e2e_noise;
 pub mod e2e_tls;
+pub mod hello;
 pub mod identity;
+pub mod kx;
 mod neg;
 mod reassembly;
 pub mod record;
@@ -33,14 +35,15 @@ use url::Url;
 
 use crate::connlog::{AddrKind, ConnLog, ConnLogConfig, SessionLog};
 use crate::e2e::{authenticate_incoming, client_connect, client_endpoint, server_endpoint};
+use crate::hello::ClientSide;
 use crate::identity::{
     CertHash, Credentials, DeviceIdentity, ROUTING_HASH_LEN, RelayEndpoint, RelayEntry,
-    RelayProtocol, RoutingHash, SECRET_LEN, Share, ShareIdentity, Token,
+    RelayProtocol, Secret, Share, ShareIdentity, Token,
 };
 use crate::neg::{NegChannel, SignalNegChannel};
 use crate::record::{
-    Carrier, EndpointRef, Fault, MtuSource, Outcome, PathKind, PathState, Reason, Recorder, Role,
-    RttSource, StepHandle, StepKind,
+    Carrier, EndpointRef, Fault, KeyExchange, MtuSource, Outcome, PathKind, PathState, Reason,
+    Recorder, Role, RttSource, StepHandle, StepKind,
 };
 use crate::server::TunnelError;
 pub use crate::server::is_local_address;
@@ -1094,14 +1097,15 @@ async fn park_and_accept(
         return Ok(None);
     }
 
-    // A client is here — run the timed E2E TLS server handshake + secret.
-    let transport = e2e_tls::accept(tcp, identity).await?;
+    // A client is here — run the timed E2E TLS server handshake + hellos.
+    let (transport, generation) = e2e_tls::accept(tcp, identity).await?;
     Ok(Some(carrier::PeerSession {
         transport,
         remote_addr: relay_addr,
         quic_conn: None,
         signal: None,
         fixed_mtu: carrier::STREAM_TUNNEL_MTU,
+        generation,
     }))
 }
 
@@ -1273,7 +1277,8 @@ async fn noise_accept_dispatcher(
     // One deobfuscator for this identity's whole flow. It reverses the wire
     // shaping before we inspect recv_index/routing_hash at fixed offsets; the
     // clean bytes are what we route AND forward to the per-session channels.
-    let shaper = crate::transport::shaper::nz_shaper(&identity.routing_hash, &identity.secret);
+    let shaper =
+        crate::transport::shaper::nz_shaper(&identity.routing_hash, identity.secret.as_bytes());
     // The `routing_hash` prefix is cleartext on the wire (a passive censor learns
     // it), so an attacker can forge msg1-shaped packets. We insert routing entries
     // BEFORE the psk-gated handshake completes (they're needed to route msg1
@@ -1404,6 +1409,7 @@ async fn noise_accept_dispatcher(
                         let delivered = stx
                             .send((
                                 carrier::PeerSession {
+                                    generation: transport.generation(),
                                     transport: Box::new(transport),
                                     remote_addr,
                                     quic_conn: None,
@@ -1464,7 +1470,6 @@ async fn run_share_loop(
         rec: rec.clone(),
         stop: cancel.clone(),
     };
-    let secret = identity.secret;
     let mut tunnel_cancel: Option<CancellationToken> = None;
     let mut iteration: u32 = 0;
     // Generation of the ACTIVE session's endpoint (None: direct/tcp/nz).
@@ -1536,6 +1541,7 @@ async fn run_share_loop(
                         let cancel = cancel.clone();
                         let listener_gen = generation;
                         let accept_rec = rec.clone();
+                        let identity = identity.clone();
                         tokio::spawn(async move {
                             // Written as `started` immediately: a handshake
                             // that hangs, or a task cancelled mid-flight,
@@ -1549,7 +1555,7 @@ async fn run_share_loop(
                                 _ = cancel.cancelled() => {
                                     accepting.skip(Reason::Cancelled, "share stopping");
                                 }
-                                res = authenticate_incoming(incoming, &secret, true) => match res {
+                                res = authenticate_incoming(incoming, &identity, true) => match res {
                                     Ok(session) => {
                                         accepting.peer(session.conn.remote_address()).ok();
                                         let _ = tx.send((carrier::PeerSession::from_quic(session), Some(listener_gen)));
@@ -1575,6 +1581,7 @@ async fn run_share_loop(
                         let tx = session_tx.clone();
                         let cancel = cancel.clone();
                         let accept_rec = rec.clone();
+                        let identity = identity.clone();
                         tokio::spawn(async move {
                             let accepting = accept_rec
                                 .step_now(StepKind::Accept)
@@ -1584,7 +1591,7 @@ async fn run_share_loop(
                                 _ = cancel.cancelled() => {
                                     accepting.skip(Reason::Cancelled, "share stopping");
                                 }
-                                res = authenticate_incoming(incoming, &secret, true) => match res {
+                                res = authenticate_incoming(incoming, &identity, true) => match res {
                                     Ok(session) => {
                                         accepting.peer(session.conn.remote_address()).ok();
                                         let _ = tx.send((carrier::PeerSession::from_quic(session), None));
@@ -1783,6 +1790,7 @@ fn spawn_responder_tunnel(
         quic_conn,
         signal,
         fixed_mtu,
+        generation,
     } = session;
 
     // On a relayed carrier `remote_addr` is the *relay's* address: the exit
@@ -1792,6 +1800,10 @@ fn spawn_responder_tunnel(
         .peer(remote_addr)
         .carrier(carrier_kind)
         .path(path_kind)
+        .secured(
+            generation,
+            KeyExchange::of_session(carrier_kind, generation),
+        )
         .ok();
     let meters = SessionMeters::new(&rec, carrier_kind, path_kind, quic_conn.clone(), fixed_mtu);
 
@@ -2011,6 +2023,18 @@ fn spawn_responder_tunnel(
     });
 }
 
+/// What [`connect`] returns when its first dial failed. An outdated sharer
+/// is named in words a platform can recognize ([`identity::PEER_OUTDATED`]):
+/// trying again does not help, the Spora on the sharing device needs an
+/// update, and that is worth telling the user apart from "could not
+/// connect".
+fn initial_dial_error(e: &Fault) -> String {
+    match e.reason {
+        Reason::PeerOutdated => format!("initial dial: {}: {}", identity::PEER_OUTDATED, e),
+        _ => format!("initial dial: {}", e),
+    }
+}
+
 /// Connect to a sharer via the URL. Returns the IP-level transport plus the
 /// keepalive controls so the caller (CLI/FFI) can toggle dormant mode.
 pub async fn connect(url: Url, config: &Config) -> Result<ConnectResult, String> {
@@ -2019,10 +2043,16 @@ pub async fn connect(url: Url, config: &Config) -> Result<ConnectResult, String>
         Err(e) => {
             // Worth a record of its own: "the link is malformed" is a
             // diagnosis, and it is the first thing anyone asks about.
+            // A link this build is too old for is another diagnosis again:
+            // the app needs an update, the link is fine.
+            let reason = if e.contains(identity::TOO_NEW) {
+                Reason::TokenTooNew
+            } else {
+                Reason::BadToken
+            };
             let rec = open_record(config, Role::Client, None, Vec::new());
-            rec.mark(StepKind::TokenParse)
-                .fail(Reason::BadToken, e.clone());
-            rec.close(Outcome::NeverConnected, Some(Reason::BadToken), None);
+            rec.mark(StepKind::TokenParse).fail(reason, e.clone());
+            rec.close(Outcome::NeverConnected, Some(reason), None);
             return Err(e);
         }
     };
@@ -2088,7 +2118,7 @@ pub async fn connect(url: Url, config: &Config) -> Result<ConnectResult, String>
                 Some(e.reason),
                 Some(e.detail.clone()),
             );
-            return Err(format!("initial dial: {}", e));
+            return Err(initial_dial_error(&e));
         }
     };
 
@@ -2383,6 +2413,20 @@ fn start_at(
 ///
 /// `silent` is the run's memory of endpoints that went silent while a later
 /// one worked: they are tried last, and this dial's outcome updates it.
+/// Keep `e` as the error a failed dial reports: the latest one, except that
+/// an attempt which found the far end itself wanting (an outdated sharer,
+/// someone who is not the sharer) is not displaced by a later attempt that
+/// only failed to get through. The first says why no path will work; a
+/// timeout on the next relay says nothing more.
+fn keep_dial_error(kept: &mut Option<Fault>, e: Fault) {
+    let about_the_peer =
+        |f: &Fault| matches!(f.reason, Reason::PeerOutdated | Reason::ProofMismatch);
+    if kept.as_ref().is_some_and(about_the_peer) && !about_the_peer(&e) {
+        return;
+    }
+    *kept = Some(e);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dial_relays(
     relay_addrs: &[(SocketAddr, RelayProtocol)],
@@ -2456,11 +2500,9 @@ async fn dial_relays(
             let ctx = carrier::DialCtx {
                 target: addr,
                 cert_hash: token.cert_hash,
-                routing_hash: token.routing_hash(),
-                secret: token.secret,
+                client: ClientSide::of_token(token),
                 protector: &config.protector,
                 timings: &config.timings,
-                expect_ack: true,
                 rec,
             };
             let index = attempts.len();
@@ -2489,7 +2531,7 @@ async fn dial_relays(
                     Err(e) => {
                         warn!("relay {addr} dial failed: {e}");
                         step.fail_with(&e);
-                        last_err = Some(e);
+                        keep_dial_error(&mut last_err, e);
                         continue;
                     }
                 };
@@ -2524,19 +2566,16 @@ async fn dial_relays(
             });
         }
 
-        // Present the secret on the next finished handshake.
+        // Prove the secret on the next finished handshake.
         if authenticating.is_none()
             && let Some((index, conn)) = finished.pop_front()
         {
             let addr = attempts[index].addr;
             let deadline = attempts[index].deadline;
-            let secret = token.secret;
+            let client = ClientSide::of_token(token);
             let auth: AuthFuture<'_> = Box::pin(async move {
-                match tokio::time::timeout_at(
-                    deadline,
-                    e2e::client_authenticate(conn, &secret, true),
-                )
-                .await
+                match tokio::time::timeout_at(deadline, e2e::client_authenticate(conn, &client))
+                    .await
                 {
                     Ok(r) => r,
                     Err(_) => Err(timed_out(addr)),
@@ -2572,7 +2611,7 @@ async fn dial_relays(
                 if attempts[index].conclude_failed(&e) {
                     went_silent.push(attempts[index].addr);
                 }
-                last_err = Some(e);
+                keep_dial_error(&mut last_err, e);
             }
             DialEvent::Authenticated(r) => {
                 let (index, _) = authenticating.take().expect("guarded");
@@ -2580,7 +2619,7 @@ async fn dial_relays(
                     Ok(session) => break Some((index, carrier::PeerSession::from_quic(*session))),
                     Err(e) => {
                         attempts[index].conclude_failed(&e);
-                        last_err = Some(e);
+                        keep_dial_error(&mut last_err, e);
                     }
                 }
             }
@@ -2653,6 +2692,7 @@ fn start_client_session(
         quic_conn,
         signal,
         fixed_mtu,
+        generation,
     } = session;
 
     let carrier_kind = Carrier::of_protocol(protocol);
@@ -2679,6 +2719,10 @@ fn start_client_session(
         .peer(remote_addr)
         .carrier(carrier_kind)
         .path(path_kind)
+        .secured(
+            generation,
+            KeyExchange::of_session(carrier_kind, generation),
+        )
         .ok();
     let meters = SessionMeters::new(rec, carrier_kind, path_kind, quic_conn.clone(), fixed_mtu);
     if let Ok(mut live) = live_session.lock() {
@@ -2756,8 +2800,7 @@ fn start_client_session(
         let signal = signal.expect("attempt_upgrade requires a signal channel");
         let role = DirectRole::Initiator {
             cert_hash: token.cert_hash,
-            routing_hash: token.routing_hash(),
-            secret: token.secret,
+            client: ClientSide::of_token(token),
         };
         let stun_servers = config.stun_servers.clone();
         let protector = config.protector.clone();
@@ -3094,8 +3137,7 @@ fn spawn_sampler(meters: SessionMeters, cancel: CancellationToken, ended: Cancel
 pub(crate) enum DirectRole {
     Initiator {
         cert_hash: CertHash,
-        routing_hash: RoutingHash,
-        secret: [u8; SECRET_LEN],
+        client: ClientSide,
     },
     Responder {
         identity: Arc<ShareIdentity>,
@@ -3406,19 +3448,14 @@ pub(crate) async fn try_direct_upgrade(
         }
 
         let result = match &role {
-            DirectRole::Initiator {
-                cert_hash,
-                routing_hash,
-                secret,
-            } => {
+            DirectRole::Initiator { cert_hash, client } => {
                 try_direct_as_initiator(
                     &mut signal,
                     stun_servers,
                     path_ipv6,
                     protector,
                     *cert_hash,
-                    *routing_hash,
-                    *secret,
+                    *client,
                     &timings,
                     &meters.rec,
                 )
@@ -3446,7 +3483,11 @@ pub(crate) async fn try_direct_upgrade(
                     .local(path.local)
                     .peer(path.peer)
                     .path(PathKind::DirectPunched)
-                    .carrier(meters.carrier);
+                    .carrier(meters.carrier)
+                    .secured(
+                        path.generation,
+                        KeyExchange::of_session(meters.carrier, path.generation),
+                    );
                 let applied = match upgrade_sender.send(transport) {
                     Ok(applied) => applied,
                     Err(_) => {
@@ -3576,6 +3617,8 @@ struct DirectPath {
     /// which reports `fixed_mtu` immediately.
     quic_conn: Option<Connection>,
     fixed_mtu: u16,
+    /// The protocol generation the direct session runs at.
+    generation: u8,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3585,8 +3628,7 @@ async fn try_direct_as_initiator(
     path_ipv6: bool,
     protector: &SocketProtector,
     cert_hash: CertHash,
-    routing_hash: RoutingHash,
-    secret: [u8; SECRET_LEN],
+    client: ClientSide,
     timings: &Timings,
     rec: &Recorder,
 ) -> Result<(IpTransport, DirectPath), DirectError> {
@@ -3638,7 +3680,7 @@ async fn try_direct_as_initiator(
         .step_now(StepKind::Punch)
         .local(external_addr)
         .peer(peer_addr);
-    let (punch_pkt, verify_pkt) = punch_markers(&secret);
+    let (punch_pkt, verify_pkt) = punch_markers(&client.secret);
     let (socket, learned_peer) = match punch_and_verify(
         socket,
         peer_addr,
@@ -3677,8 +3719,7 @@ async fn try_direct_as_initiator(
             socket,
             learned_peer,
             &cert_hash,
-            &routing_hash,
-            &secret,
+            &client,
             timings.relay_dial_timeout,
             timings.quic_idle_timeout,
         )
@@ -3694,6 +3735,7 @@ async fn try_direct_as_initiator(
             }
         };
         let _ = transport.take_signal(); // already direct — no further upgrade
+        let generation = transport.generation();
         return Ok((
             Box::new(transport),
             DirectPath {
@@ -3701,19 +3743,22 @@ async fn try_direct_as_initiator(
                 local: local_addr,
                 quic_conn: None,
                 fixed_mtu: crate::transport::noise::NZ_TUNNEL_MTU,
+                generation,
             },
         ));
     }
     let std_sock = socket
         .into_std()
         .map_err(|e| DirectError::transient(Fault::from_io(&e).context("into_std")))?;
-    let endpoint = client_endpoint(std_sock, cert_hash, routing_hash, timings)
+    let endpoint = client_endpoint(std_sock, cert_hash, client.routing_hash, timings)
         .map_err(DirectError::transient)?;
     // Dial the address the peer's packets actually came from — our NAT has a
     // mapping open toward it, which may not be true of the signaled address.
-    // No accept ack on the direct path: the secret is already proven good, and
-    // waiting on a reverse-direction byte over a fresh punch only adds failures.
-    let session = match client_connect(&endpoint, learned_peer, &secret, false).await {
+    // The hellos are exchanged here as on the relay path, the sharer's answer
+    // waited for: that address came from packets anyone on the path could
+    // have sent, so what answers there has to prove the secret before the
+    // tunnel moves to it.
+    let session = match client_connect(&endpoint, learned_peer, &client).await {
         Ok(s) => {
             building.carrier(Carrier::Quic).ok();
             s
@@ -3734,6 +3779,7 @@ async fn try_direct_as_initiator(
             local: local_addr,
             quic_conn: Some(conn),
             fixed_mtu: 0,
+            generation: session.generation,
         },
     ))
 }
@@ -3832,7 +3878,8 @@ async fn try_direct_as_responder(
     // the relay path; independent keys.
     if signal.is_noise() {
         let socket = std::sync::Arc::new(socket);
-        let shaper = crate::transport::shaper::nz_shaper(&identity.routing_hash, &identity.secret);
+        let shaper =
+            crate::transport::shaper::nz_shaper(&identity.routing_hash, identity.secret.as_bytes());
         let (rx, pump) = crate::transport::noise::spawn_socket_pump(socket.clone(), shaper);
         let mut transport = match crate::transport::noise::noise_accept(
             socket,
@@ -3856,6 +3903,7 @@ async fn try_direct_as_responder(
         };
         let peer = transport.peer_addr();
         let _ = transport.take_signal(); // already direct — no further upgrade
+        let generation = transport.generation();
         return Ok((
             Box::new(transport),
             DirectPath {
@@ -3863,6 +3911,7 @@ async fn try_direct_as_responder(
                 local: local_addr,
                 quic_conn: None,
                 fixed_mtu: crate::transport::noise::NZ_TUNNEL_MTU,
+                generation,
             },
         ));
     }
@@ -3896,8 +3945,9 @@ async fn try_direct_as_responder(
             )));
         }
     };
-    // No accept ack on the direct path (see the initiator-side note).
-    let session = match authenticate_incoming(incoming, &identity.secret, false).await {
+    // A hello is answered on the direct path as on any other. A client from
+    // before hellos gets no ack byte here: it does not wait for one.
+    let session = match authenticate_incoming(incoming, identity, false).await {
         Ok(s) => {
             building.carrier(Carrier::Quic).ok();
             s
@@ -3918,6 +3968,7 @@ async fn try_direct_as_responder(
             local: local_addr,
             quic_conn: Some(conn),
             fixed_mtu: 0,
+            generation: session.generation,
         },
     ))
 }
@@ -4303,15 +4354,15 @@ const PUNCH_MARKER_LEN: usize = 16;
 /// secret so they are unpredictable to an on-path observer — the secret travels
 /// out of band in the share URL, never on the wire — instead of the old fixed
 /// `sporaHP1P`/`sporaHP1V` literals a DPI box could byte-match. Both peers
-/// derive identical values from the same 16-byte secret; the two markers differ
+/// derive identical values from the share's secret; the two markers differ
 /// (distinct derivation labels) so a received VERIFY still proves the path is
 /// bidirectional. Security still comes from the QUIC handshake that follows —
 /// these only steer where we point it.
-fn punch_markers(secret: &[u8; SECRET_LEN]) -> ([u8; PUNCH_MARKER_LEN], [u8; PUNCH_MARKER_LEN]) {
+fn punch_markers(secret: &Secret) -> ([u8; PUNCH_MARKER_LEN], [u8; PUNCH_MARKER_LEN]) {
     let derive = |label: &[u8]| {
-        let mut input = Vec::with_capacity(label.len() + SECRET_LEN);
+        let mut input = Vec::with_capacity(label.len() + Secret::LEN);
         input.extend_from_slice(label);
-        input.extend_from_slice(secret);
+        input.extend_from_slice(secret.as_bytes());
         let digest = ring::digest::digest(&ring::digest::SHA256, &input);
         let mut marker = [0u8; PUNCH_MARKER_LEN];
         marker.copy_from_slice(&digest.as_ref()[..PUNCH_MARKER_LEN]);
@@ -4833,6 +4884,43 @@ mod tests {
     }
     use crate::transport::upgradable::upgradable_transport;
 
+    /// What a failed dial reports: the last attempt's error, unless an
+    /// earlier attempt found the sharer itself outdated.
+    #[test]
+    fn a_failed_first_dial_names_an_outdated_sharer_for_the_platform() {
+        let outdated = initial_dial_error(&Fault::new(Reason::PeerOutdated, "needs an update"));
+        assert!(outdated.contains(identity::PEER_OUTDATED), "{outdated}");
+        assert!(outdated.ends_with("needs an update"), "{outdated}");
+        for reason in [
+            Reason::HandshakeTimeout,
+            Reason::AuthRejected,
+            Reason::ProofMismatch,
+        ] {
+            let other = initial_dial_error(&Fault::new(reason, "no"));
+            assert_eq!(other, "initial dial: no");
+            assert!(!other.contains(identity::PEER_OUTDATED));
+        }
+        // Neither marker is part of the other: a platform checks for both.
+        assert!(!identity::PEER_OUTDATED.contains(identity::TOO_NEW));
+        assert!(!identity::TOO_NEW.contains(identity::PEER_OUTDATED));
+    }
+
+    #[test]
+    fn a_dial_reports_an_outdated_sharer_over_a_later_timeout() {
+        let mut kept = None;
+        keep_dial_error(&mut kept, Fault::new(Reason::NoResponse, "relay 1"));
+        keep_dial_error(&mut kept, Fault::new(Reason::PeerOutdated, "relay 2"));
+        keep_dial_error(&mut kept, Fault::new(Reason::NoResponse, "relay 3"));
+        assert_eq!(kept.as_ref().unwrap().reason, Reason::PeerOutdated);
+        keep_dial_error(&mut kept, Fault::new(Reason::ProofMismatch, "relay 4"));
+        assert_eq!(kept.as_ref().unwrap().reason, Reason::ProofMismatch);
+
+        let mut kept = None;
+        keep_dial_error(&mut kept, Fault::new(Reason::AuthRejected, "relay 1"));
+        keep_dial_error(&mut kept, Fault::new(Reason::NoResponse, "relay 2"));
+        assert_eq!(kept.unwrap().reason, Reason::NoResponse, "as before");
+    }
+
     /// Regression test: a CLOSED signal channel must be terminal for
     /// `try_direct_upgrade`. The responder used to loop straight back into
     /// `try_direct_as_responder` on any error; with the peer's signal stream
@@ -4842,7 +4930,8 @@ mod tests {
         let _ = env_logger::builder().is_test(true).try_init();
         let timings = Timings::default();
         let identity = Arc::new(ShareIdentity::generate());
-        let secret = identity.secret;
+        let client = ClientSide::of_share(&identity);
+        let a_identity = identity.clone();
 
         // Direct A<->B QUIC session on loopback (no relay needed: we only
         // want a real SignalChannel riding a real bidi stream).
@@ -4857,14 +4946,12 @@ mod tests {
             client_endpoint(b_std, identity.cert_hash, identity.routing_hash, &timings).unwrap();
 
         let accept_task = tokio::spawn(async move {
-            accept_one(&a_endpoint, &secret, false)
+            accept_one(&a_endpoint, &a_identity, false)
                 .await
                 .unwrap()
                 .unwrap()
         });
-        let b_session = client_connect(&b_endpoint, a_addr, &secret, false)
-            .await
-            .unwrap();
+        let b_session = client_connect(&b_endpoint, a_addr, &client).await.unwrap();
         let a_session = accept_task.await.unwrap();
 
         // Keep B's connection alive but drop ONLY its signal half, so A's
@@ -4874,6 +4961,7 @@ mod tests {
             conn: _b_conn,
             transport: _b_transport,
             signal: b_signal,
+            generation: _,
         } = b_session;
         drop(b_signal);
 

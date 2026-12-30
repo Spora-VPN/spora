@@ -828,6 +828,15 @@ async fn run(mode: Mode, shutdown: Option<&Shutdown>) -> Result<(), Box<dyn std:
                     }
                     share
                 }
+                StoredShare::Newer(why) => {
+                    return Err(format!(
+                        "the share at {} was made by a newer spora than this one and is \
+                         left as it is ({why}). Update spora to serve it, or pass --fresh \
+                         to replace it with a new share (a new URL).",
+                        path.display()
+                    )
+                    .into());
+                }
                 stored => {
                     if let StoredShare::Replace(why) = stored {
                         notice!(
@@ -3499,6 +3508,9 @@ enum StoredShare {
     /// another device, or has other relays than the run asks for (the
     /// relays are in the URL, so other relays are another share).
     Replace(String),
+    /// A share a newer spora made (the read error): neither served nor
+    /// replaced.
+    Newer(String),
 }
 
 fn stored_share(
@@ -3514,6 +3526,9 @@ fn stored_share(
         return StoredShare::None;
     };
     StoredShare::Replace(match Share::from_blob(&bytes) {
+        // A newer spora's share is not this one's to throw away: its URL
+        // is in other people's hands.
+        Err(e) if e.contains(spora_core::identity::TOO_NEW) => return StoredShare::Newer(e),
         Err(e) => format!("it cannot be read ({e})"),
         Ok(share) if share.cert_hash != device.cert_hash() => {
             "it was made under another device identity".to_string()
@@ -3698,6 +3713,19 @@ mod identity_persistence_tests {
 
         std::fs::write(&path, b"garbage").unwrap();
         assert!(replaced(&WantedRelays::Any, &device).contains("cannot be read"));
+
+        // A share a newer spora made is kept, unless --fresh says otherwise.
+        let mut newer = Share::new(&device, relay(1)).unwrap().to_blob();
+        newer[4] += 1;
+        std::fs::write(&path, &newer).unwrap();
+        assert!(matches!(
+            stored_share(&path, false, &device, &WantedRelays::Any),
+            StoredShare::Newer(_)
+        ));
+        assert!(matches!(
+            stored_share(&path, true, &device, &WantedRelays::Any),
+            StoredShare::None
+        ));
 
         std::fs::remove_dir_all(&dir).ok();
     }

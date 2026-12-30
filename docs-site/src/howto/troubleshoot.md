@@ -39,6 +39,20 @@ something answered but the session never completed. If the sharer
 advertises a TCP carrier, the client falls back to it automatically;
 otherwise ask the sharer to add one.
 
+**`never_connected` with reason `peer_outdated`.** The sharer answered,
+and runs a spora from before 0.4.0. A client from 0.4.0 on does not
+connect to one: that release changed the key exchange and how the two ends
+prove the link's secret to each other. Update spora on the sharing
+machine; its link stays the same. Trying again does not help. Over the
+`nz` carrier the same case ends as `connect_timeout`, because an older
+sharer cannot read the newer client's first message. The other way round
+works: a sharer from 0.4.0 on still serves older clients on a link made
+before the update.
+
+**`spora use` says the link was made by a newer spora, or is not one it
+reads.** Links made by 0.4.0 and later are longer than the ones earlier
+versions read. Update spora on the connecting machine.
+
 **A `relay_dial` step `skipped` (`cancelled`) in a run that connected.**
 The share's link may name a relay by more than one address (IPv6 and
 IPv4, or several relays). When one has not answered within a second and a

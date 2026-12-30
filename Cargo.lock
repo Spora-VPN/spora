@@ -2035,7 +2035,7 @@ checksum = "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58"
 
 [[package]]
 name = "relay"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "clap",
  "env_logger",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "relay-client"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "log",
  "rcgen",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "spora-cli"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "clap",
  "env_logger",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "spora-core"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2598,7 +2598,7 @@ dependencies = [
 
 [[package]]
 name = "spora-ffi"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "android_logger",
  "log",
@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "spora-lab"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "env_logger",
  "etherparse",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "spora-service"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "spora-vpn"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "libc",
